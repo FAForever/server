@@ -93,11 +93,8 @@ class ConfigurationStore:
         self.MQ_SERVER = "127.0.0.1"
         self.MQ_PORT = 5672
         self.MQ_VHOST = "/faf-core"
-        self.MQ_EXCHANGE_NAME = "faf-rabbitmq"
-        self.OUTBOUND_EXCHANGE_NAME = "lobby-message-outbound"
-        self.INBOUND_EXCHANGE_NAME = "lobby-message-inbound"
-        self.SESSION_EXCHANGE_NAME = "lobby-session-state"
-        self.SESSION_REQUEST_EXCHANGE_NAME = "lobby-session-request"
+        self.MQ_EXCHANGE_NAME = "faf-lobby"
+        self.CLIENT_EXCHANGE_NAME = "client-message"
         self.TRACK_PLAYER_STATE = True
         self.CLEAN_EXPIRED_SESSIONS = True
 

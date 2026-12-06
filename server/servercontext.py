@@ -85,18 +85,16 @@ class ServerContext:
         )
 
         await self._connect()
-        await self._declare_exchange(config.INBOUND_EXCHANGE_NAME, ExchangeType.TOPIC)
-        await self._declare_exchange(config.SESSION_EXCHANGE_NAME, ExchangeType.TOPIC)
-        await self._declare_exchange(config.OUTBOUND_EXCHANGE_NAME, ExchangeType.TOPIC)
-        await self._declare_exchange(config.SESSION_REQUEST_EXCHANGE_NAME, ExchangeType.TOPIC)
+        await self._declare_exchange(config.MQ_EXCHANGE_NAME, ExchangeType.TOPIC)
+        await self._declare_exchange(config.CLIENT_EXCHANGE_NAME, ExchangeType.TOPIC)
 
         hostname = socket.gethostname()
 
         # Declare and consume state messages (already authenticated player connected)
-        session_queue_name = f"{config.SESSION_EXCHANGE_NAME}.state.{hostname}"
+        session_queue_name = f"{config.MQ_EXCHANGE_NAME}.state.{hostname}"
         session_consumer = await self.declare_queue_and_consume(
-            exchange_name=config.SESSION_EXCHANGE_NAME,
-            routing_keys=["#"],
+            exchange_name=config.MQ_EXCHANGE_NAME,
+            routing_keys=["player.session.update"],
             callback=self._on_session_message,
             queue_name=session_queue_name,
         )
@@ -104,9 +102,9 @@ class ServerContext:
             self._consumer_tags.append(session_consumer)
 
         # Declare and consume client messages
-        client_queue_name = f"{config.INBOUND_EXCHANGE_NAME}.client.{hostname}"
+        client_queue_name = f"{config.CLIENT_EXCHANGE_NAME}.client.{hostname}"
         client_consumer = await self.declare_queue_and_consume(
-            exchange_name=config.INBOUND_EXCHANGE_NAME,
+            exchange_name=config.CLIENT_EXCHANGE_NAME,
             routing_keys=client_routing_keys,
             callback=self._on_client_message,
             queue_name=client_queue_name,
@@ -114,13 +112,13 @@ class ServerContext:
         if client_consumer is not None:
             self._consumer_tags.append(client_consumer)
 
-        await self.publish(config.SESSION_REQUEST_EXCHANGE_NAME, "", {}, reply_to=session_queue_name)
+        await self.publish(config.MQ_EXCHANGE_NAME, "", {}, reply_to=session_queue_name)
 
         self._logger.info(
             "%s: listening on RabbitMQ exchanges: connection=%s, state=%s",
             self.name,
-            config.INBOUND_EXCHANGE_NAME,
-            config.SESSION_EXCHANGE_NAME,
+            config.CLIENT_EXCHANGE_NAME,
+            config.MQ_EXCHANGE_NAME,
         )
 
         if config.CLEAN_EXPIRED_SESSIONS:
