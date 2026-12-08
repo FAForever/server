@@ -278,7 +278,7 @@ class ServerInstance(object):
             list(self.services.values()),
         )
         await ctx.listen(
-            client_routing_keys=["lobby.legacy.#", "gpg.#"],
+            client_routing_keys=["inbound.faf.legacy.#", "inbound.gpg.#"],
         )
 
         self.contexts.add(ctx)

@@ -495,8 +495,8 @@ _session_counter = 0
 class ClientRabbitMQProtocol(Protocol):
     """
     Client-side protocol implementation over RabbitMQ for integration tests.
-    Sends client messages wrapped with session over INBOUND_EXCHANGE_NAME.
-    Receives server messages from OUTBOUND_EXCHANGE_NAME and unwraps them.
+    Sends client messages wrapped with session over CLIENT_EXCHANGE_NAME.
+    Receives server messages from CLIENT_EXCHANGE_NAME and unwraps them.
     """
 
     def __init__(
@@ -547,8 +547,8 @@ class ClientRabbitMQProtocol(Protocol):
 
         task = asyncio.create_task(
             self.server_context.publish(
-                exchange_name=config.INBOUND_EXCHANGE_NAME,
-                routing="lobby.legacy.client",
+                exchange_name=config.CLIENT_EXCHANGE_NAME,
+                routing="inbound.faf.legacy.#",
                 payload=self._wrap_message_with_session(message),
             )
         )
@@ -564,8 +564,8 @@ class ClientRabbitMQProtocol(Protocol):
 
         task = asyncio.create_task(
             self.server_context.publish_many(
-                exchange_name=config.INBOUND_EXCHANGE_NAME,
-                routing="lobby.legacy.client",
+                exchange_name=config.CLIENT_EXCHANGE_NAME,
+                routing="inbound.faf.legacy.#",
                 payloads=[self._wrap_message_with_session(message) for message in messages],
             )
         )
@@ -604,7 +604,7 @@ class ClientRabbitMQProtocol(Protocol):
         if self.server_context is not None and self.player_id is not None:
             with contextlib.suppress(Exception):
                 await self.server_context.publish(
-                    exchange_name=config.SESSION_EXCHANGE_NAME,
+                    exchange_name=config.MQ_EXCHANGE_NAME,
                     routing="",
                     payload={
                         "player_id": self.player_id,
@@ -666,7 +666,7 @@ async def _connect_and_sign_in(
                 await queue.put(payload.get("message"))
 
     res = await server_context.declare_queue_and_consume(
-        exchange_name=config.OUTBOUND_EXCHANGE_NAME,
+        exchange_name=config.CLIENT_EXCHANGE_NAME,
         routing_keys=["#"],
         callback=_on_outbound_message,
         exclusive=True,
@@ -676,7 +676,7 @@ async def _connect_and_sign_in(
         proto.consumer_queue, proto.consumer_tag = res
 
     await server_context.publish(
-        exchange_name=config.SESSION_EXCHANGE_NAME,
+        exchange_name=config.MQ_EXCHANGE_NAME,
         routing="",
         payload={
             "player_id": player_id,
