@@ -112,7 +112,7 @@ class ServerContext:
         if client_consumer is not None:
             self._consumer_tags.append(client_consumer)
 
-        await self.publish(config.MQ_EXCHANGE_NAME, "", {}, reply_to=session_queue_name)
+        await self.publish(config.MQ_EXCHANGE_NAME, "player.session.request", {}, reply_to=session_queue_name)
 
         self._logger.info(
             "%s: listening on RabbitMQ exchanges: connection=%s, state=%s",
