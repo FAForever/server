@@ -26,6 +26,7 @@ import server.metrics as metrics
 from server import (
     BroadcastService,
     GameService,
+    GameServiceClient,
     LadderService,
     OAuthService,
     PartyService,
@@ -42,10 +43,29 @@ from server.protocol.protocol import json_encoder
 from server.servercontext import ServerContext
 from tests.utils import exhaust_callbacks
 
+from .fake_game_service import FakeGameService
 
 @pytest.fixture
 def mock_games():
     return mock.create_autospec(GameService)
+
+
+@pytest.fixture
+async def fake_game_service(database, game_service):
+    # Share the lobby's game id counter so the ids of service launched games
+    # and lobby hosted games never collide
+    service = FakeGameService(database, game_service.create_uid)
+    await service.start()
+    yield service
+    await service.stop()
+
+
+@pytest.fixture
+async def game_service_client(message_queue_service, fake_game_service):
+    client = GameServiceClient(message_queue_service)
+    await client.initialize()
+    yield client
+    await client.shutdown()
 
 
 @pytest.fixture
@@ -166,6 +186,7 @@ async def lobby_server_factory(
         veto_service,
         policy_server,
         jwks_server,
+        game_service_client,
 ):
     all_contexts = []
 
@@ -186,6 +207,7 @@ async def lobby_server_factory(
                 "oauth_service": oauth_service,
                 "violation_service": violation_service,
                 "veto_service": veto_service,
+                "game_service_client": game_service_client,
             })
         # Set up the back reference
         broadcast_service.server = instance
@@ -607,7 +629,7 @@ class ClientRabbitMQProtocol(Protocol):
             with contextlib.suppress(Exception):
                 await self.server_context.publish(
                     exchange_name=config.MQ_EXCHANGE_NAME,
-                    routing="",
+                    routing="player.session.update",
                     payload={
                         "player_id": self.player_id,
                         "session_id": self.session,
@@ -679,7 +701,7 @@ async def _connect_and_sign_in(
 
     await server_context.publish(
         exchange_name=config.MQ_EXCHANGE_NAME,
-        routing="",
+        routing="player.session.update",
         payload={
             "player_id": player_id,
             "session_id": session_id,

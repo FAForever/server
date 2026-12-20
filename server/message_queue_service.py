@@ -40,6 +40,10 @@ class MessageQueueService(Service):
     def __init__(self) -> None:
         self._connection: Optional[AbstractConnection] = None
         self._channel: Optional[AbstractChannel] = None
+        # Publishes run in transactions, and acknowledgements sent on a channel
+        # in the middle of a transaction break it. So consumers get a channel
+        # of their own.
+        self._consumer_channel: Optional[AbstractChannel] = None
         self._exchanges: dict[str, AbstractExchange] = {}
         self._exchange_types: dict[str, ExchangeType] = {}
         self._is_ready = False
@@ -96,6 +100,9 @@ class MessageQueueService(Service):
         assert self._connection is not None
 
         self._channel = await self._connection.channel(publisher_confirms=False)
+        self._consumer_channel = await self._connection.channel(
+            publisher_confirms=False
+        )
         self._logger.debug("Connected to RabbitMQ %r", self._connection)
 
     async def declare_exchange(
@@ -130,6 +137,10 @@ class MessageQueueService(Service):
         await self._shutdown()
 
     async def _shutdown(self) -> None:
+        if self._consumer_channel is not None:
+            await self._consumer_channel.close()
+            self._consumer_channel = None
+
         if self._channel is not None:
             await self._channel.close()
             self._channel = None
@@ -156,6 +167,9 @@ class MessageQueueService(Service):
             reply_to=reply_to,
         )
 
+    # The channel runs one transaction at a time. Concurrent transactions
+    # interleave their commands and the broker closes the channel.
+    @synchronizedmethod("publish_lock")
     async def publish_many(
         self,
         exchange_name: str,
@@ -220,13 +234,13 @@ class MessageQueueService(Service):
             )
             return None
 
-        assert self._channel is not None
+        assert self._consumer_channel is not None
 
         exchange = self._exchanges.get(exchange_name)
         if exchange is None:
             raise KeyError(f"Unknown exchange {exchange_name}.")
 
-        queue = await self._channel.declare_queue(
+        queue = await self._consumer_channel.declare_queue(
             queue_name,
             exclusive=exclusive,
             auto_delete=auto_delete,

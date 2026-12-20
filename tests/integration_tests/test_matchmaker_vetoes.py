@@ -1,13 +1,49 @@
+from sqlalchemy import select
+
+from server.db.models import (
+    map_pool_map_version,
+    map_version,
+    matchmaker_queue_map_pool
+)
 from server.players import PlayerState
 from tests.utils import fast_forward
 
 from .conftest import connect_and_sign_in, read_until_command
-from .test_game import (
-    client_response,
-    end_game_as_draw,
-    gen_vetoes,
-    queue_player_for_matchmaking
-)
+from .test_game import gen_vetoes, queue_player_for_matchmaking
+
+
+async def launched_map_pool_map_version_id(
+    proto,
+    database,
+    fake_game_service,
+    matchmaker_queue_map_pool_id: int,
+) -> int:
+    """
+    Wait for the game service to launch the match and return the id of the
+    map pool entry it was launched on. The game service only gets the map's
+    folder name, so look the entry up in the queue's map pool.
+    """
+    msg = await read_until_command(proto, "game_launch", timeout=10)
+    # Free the players so they can search again
+    fake_game_service.end_game(msg["uid"])
+
+    async with database.acquire() as conn:
+        return await conn.scalar(
+            select(map_pool_map_version.c.id)
+            .select_from(
+                map_pool_map_version
+                .join(map_version)
+                .join(
+                    matchmaker_queue_map_pool,
+                    matchmaker_queue_map_pool.c.map_pool_id
+                    == map_pool_map_version.c.map_pool_id,
+                )
+            )
+            .where(
+                matchmaker_queue_map_pool.c.id == matchmaker_queue_map_pool_id,
+                map_version.c.folder_name == msg["mapname"],
+            )
+        )
 
 
 async def test_vetoes_are_assigned_to_player_with_adjusting(lobby_server, player_service):
@@ -34,7 +70,12 @@ async def test_vetoes_are_assigned_to_player_with_adjusting(lobby_server, player
 
 
 @fast_forward(60)
-async def test_if_veto_bans_working(lobby_server, mocker):
+async def test_if_veto_bans_working(
+    lobby_server,
+    mocker,
+    database,
+    fake_game_service,
+):
     mocker.patch("server.matchmaker.pop_timer.config.QUEUE_POP_TIME_MAX", 0.02)
     mocker.patch("server.matchmaker.pop_timer.config.QUEUE_POP_TIME_MIN", 0.01)
 
@@ -49,16 +90,19 @@ async def test_if_veto_bans_working(lobby_server, mocker):
         await read_until_command(proto1, "match_found", timeout=10)
         await read_until_command(proto2, "match_found", timeout=10)
 
-        msg1 = await client_response(proto1)
-
-        chosen_map_pool_version_id = msg1["map_pool_map_version_id"]
+        chosen_map_pool_version_id = await launched_map_pool_map_version_id(
+            proto1, database, fake_game_service, 1
+        )
         assert chosen_map_pool_version_id == 3
-
-        await end_game_as_draw([proto1, proto2], msg1["uid"])
 
 
 @fast_forward(60)
-async def test_dynamic_max_tokens_per_map(lobby_server, mocker):
+async def test_dynamic_max_tokens_per_map(
+    lobby_server,
+    mocker,
+    database,
+    fake_game_service,
+):
     mocker.patch("server.matchmaker.pop_timer.config.QUEUE_POP_TIME_MAX", 0.02)
     mocker.patch("server.matchmaker.pop_timer.config.QUEUE_POP_TIME_MIN", 0.01)
 
@@ -73,15 +117,19 @@ async def test_dynamic_max_tokens_per_map(lobby_server, mocker):
         await read_until_command(proto1, "match_found", timeout=10)
         await read_until_command(proto2, "match_found", timeout=10)
 
-        msg1 = await client_response(proto1)
-
-        chosen_map_pool_version_id = msg1["map_pool_map_version_id"]
+        chosen_map_pool_version_id = await launched_map_pool_map_version_id(
+            proto1, database, fake_game_service, 2
+        )
         assert chosen_map_pool_version_id == 8
-        await end_game_as_draw([proto1, proto2], msg1["uid"])
 
 
 @fast_forward(60)
-async def test_partial_vetoes(lobby_server, mocker):
+async def test_partial_vetoes(
+    lobby_server,
+    mocker,
+    database,
+    fake_game_service,
+):
     mocker.patch("server.matchmaker.pop_timer.config.QUEUE_POP_TIME_MAX", 0.02)
     mocker.patch("server.matchmaker.pop_timer.config.QUEUE_POP_TIME_MIN", 0.01)
     chosen_maps = set()
@@ -97,18 +145,22 @@ async def test_partial_vetoes(lobby_server, mocker):
         await read_until_command(proto1, "match_found", timeout=10)
         await read_until_command(proto2, "match_found", timeout=10)
 
-        msg1 = await client_response(proto1)
-
-        chosen_map_pool_version_id = msg1["map_pool_map_version_id"]
+        chosen_map_pool_version_id = await launched_map_pool_map_version_id(
+            proto1, database, fake_game_service, 3
+        )
         chosen_maps.add(chosen_map_pool_version_id)
         assert chosen_map_pool_version_id in [10, 11], f"Expected map 10 or 11, got {chosen_map_pool_version_id}"
-        await end_game_as_draw([proto1, proto2], msg1["uid"])
 
     assert chosen_maps == {10, 11}, f"Expected games on both maps 10 and 11, got {chosen_maps}"
 
 
-@fast_forward(120)
-async def test_vetoes_tmm(lobby_server, mocker):
+@fast_forward(60)
+async def test_vetoes_tmm(
+    lobby_server,
+    mocker,
+    database,
+    fake_game_service,
+):
     mocker.patch("server.matchmaker.pop_timer.config.QUEUE_POP_TIME_MAX", 0.02)
     mocker.patch("server.matchmaker.pop_timer.config.QUEUE_POP_TIME_MIN", 0.01)
     for _ in range(20):
@@ -129,10 +181,10 @@ async def test_vetoes_tmm(lobby_server, mocker):
         for proto in players:
             await read_until_command(proto, "match_found", timeout=30)
 
-        msg1 = await client_response(players[0])
-        chosen_map_pool_version_id = msg1["map_pool_map_version_id"]
+        chosen_map_pool_version_id = await launched_map_pool_map_version_id(
+            players[0], database, fake_game_service, 4
+        )
         assert chosen_map_pool_version_id == 10
-        await end_game_as_draw(players, msg1["uid"])
 
 
 @fast_forward(120)

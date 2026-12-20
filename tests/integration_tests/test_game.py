@@ -2,15 +2,13 @@ import asyncio
 import gc
 import json
 import time
-from collections import defaultdict
 from datetime import datetime
 from unittest import mock
 
 import pytest
 from sqlalchemy import and_, select
 
-from server.db.models import game_join_log, game_player_stats
-from server.games.game_results import GameOutcome
+from server.db.models import game_join_log
 from server.protocol import Protocol
 from server.timing import datetime_now
 from tests.utils import fast_forward
@@ -127,16 +125,6 @@ async def client_response(proto, timeout=10):
     return msg
 
 
-async def idle_response(proto, timeout=10):
-    msg = await read_until_command(proto, "game_launch", timeout=timeout)
-    await proto.send_message({
-        "command": "GameState",
-        "target": "game",
-        "args": ["Idle"]
-    })
-    return msg
-
-
 async def open_fa(proto):
     """Simulate FA opening"""
 
@@ -166,36 +154,6 @@ async def start_search(proto, queue_name="ladder1v1"):
         queue_name=queue_name,
         timeout=10
     )
-
-
-async def end_game_as_draw(protos, game_id):
-    if not protos:
-        raise ValueError("Need at least 1 proto")
-
-    for proto in protos:
-        await proto.send_message({
-            "command": "GameState",
-            "target": "game",
-            "args": ["Launching"]
-        })
-
-    for proto in protos:
-        await read_until_launched(proto, game_id)
-
-    for proto in protos:
-        for i in range(1, len(protos) + 1):
-            await proto.send_message({
-                "command": "GameResult",
-                "target": "game",
-                "args": [i, "draw 0"]
-            })
-
-    for proto in protos:
-        await proto.send_message({
-            "command": "GameEnded",
-            "target": "game",
-            "args": []
-        })
 
 
 def gen_vetoes(veto_tuples):
@@ -295,30 +253,6 @@ async def get_player_ratings(proto, *names, rating_type="global"):
             for player_info in msg["players"]
         })
     return ratings
-
-
-async def get_player_ratings_all(proto, *names, old_ratings={}):
-    """
-    Like `get_player_ratings` but find all rating types instead of just one and
-    return a nested dictionary containing all those ratings.
-
-    If old_ratings is passed, wait for ratings to be different from old_ratings.
-    """
-    def _nested_keys(nested_dict):
-        return set(k + r for k, v in nested_dict.items() for r in v.keys())
-
-    ratings = defaultdict(dict)
-    target_keys = _nested_keys(old_ratings)
-    while _nested_keys(ratings) != target_keys:
-        msg = await read_until_command(proto, "player_info")
-        for player_info in msg["players"]:
-            for rating_type, rating in player_info["ratings"].items():
-                login = player_info["login"]
-                player_rating = tuple(rating["rating"])
-                if player_rating != old_ratings.get(login, {}).get(rating_type):
-                    ratings[login][rating_type] = player_rating
-
-    return dict(ratings)
 
 
 async def send_player_options(proto, *options):
@@ -1302,126 +1236,6 @@ async def test_partial_game_ended_rates_game(lobby_server, tmp_user):
     # The game should only be rated once
     with pytest.raises(asyncio.TimeoutError):
         await read_until_command(host_proto, "player_info", timeout=10)
-
-
-@fast_forward(100)
-async def test_ladder_game_draw_bug(lobby_server, database):
-    """
-    This simulates the infamous "draw bug" where a player could self destruct
-    their own ACU in order to kill the enemy ACU and be awarded a victory
-    instead of a draw.
-    """
-    player1_id, proto1, player2_id, proto2 = await queue_players_for_matchmaking(lobby_server)
-
-    msg1, msg2 = await asyncio.gather(*[
-        client_response(proto) for proto in (proto1, proto2)
-    ])
-    game_id = msg1["uid"]
-    army1 = msg1["map_position"]
-    army2 = msg2["map_position"]
-
-    for player_id, msg in ((player1_id, msg1), (player2_id, msg2)):
-        await send_player_options(
-            proto1,
-            (player_id, "StartSpot", msg["map_position"]),
-            (player_id, "Army", msg["map_position"]),
-            (player_id, "Faction", msg["faction"]),
-            (player_id, "Color", msg["map_position"]),
-        )
-    for proto in (proto1, proto2):
-        await proto.send_message({
-            "target": "game",
-            "command": "GameState",
-            "args": ["Launching"]
-        })
-    await read_until(
-        proto1,
-        lambda cmd: cmd["command"] == "game_info" and cmd["launched_at"]
-    )
-
-    # Player 1 ctrl-k's
-    for result in (
-        [army1, "defeat -10"],
-        [army1, "score 1"],
-        [army2, "defeat -10"]
-    ):
-        for proto in (proto1, proto2):
-            await proto.send_message({
-                "target": "game",
-                "command": "GameResult",
-                "args": result
-            })
-
-    for proto in (proto1, proto2):
-        await proto.send_message({
-            "target": "game",
-            "command": "GameEnded",
-            "args": []
-        })
-
-    ratings = await get_player_ratings_all(
-        proto1,
-        "ladder1",
-        "ladder2",
-        old_ratings={
-            "ladder1": {
-                "global": (1500, 500),
-                "ladder_1v1": (1500, 500),
-            },
-            "ladder2": {
-                "global": (1500, 500),
-                "ladder_1v1": (1500, 500),
-            },
-        }
-    )
-
-    # Both start at (1500, 500).
-    # When rated as a draw the means should barely change.
-    assert 0 < abs(ratings["ladder1"]["ladder_1v1"][0] - 1500.) < 1
-    assert 0 < abs(ratings["ladder2"]["ladder_1v1"][0] - 1500.) < 1
-
-    # Global rating should also be updated
-    assert 0 < abs(ratings["ladder1"]["global"][0] - 1500.) < 1
-    assert 0 < abs(ratings["ladder2"]["global"][0] - 1500.) < 1
-
-    async with database.acquire() as conn:
-        result = await conn.execute(
-            select(game_player_stats).where(
-                game_player_stats.c.gameId == game_id
-            )
-        )
-        for row in result:
-            assert row.result == GameOutcome.DEFEAT
-            assert row.score == 0
-
-
-@fast_forward(15)
-async def test_ladder_game_not_joinable(lobby_server):
-    """
-    We should not be able to join AUTO_LOBBY games using the `game_join` command.
-    """
-    _, _, test_proto = await connect_and_sign_in(
-        ("test", "test_password"), lobby_server
-    )
-    _, proto1, _, _ = await queue_players_for_matchmaking(lobby_server)
-    await read_until_command(test_proto, "game_info")
-
-    msg = await read_until_command(proto1, "game_launch")
-    await open_fa(proto1)
-
-    game_uid = msg["uid"]
-
-    await test_proto.send_message({
-        "command": "game_join",
-        "uid": game_uid
-    })
-
-    msg = await read_until_command(test_proto, "notice", timeout=5)
-    assert msg == {
-        "command": "notice",
-        "style": "error",
-        "text": "The game cannot be joined in this way."
-    }
 
 
 @pytest.mark.flaky
