@@ -125,6 +125,7 @@ from .configuration_service import ConfigurationService
 from .core import Service, create_services
 from .db import FAFDatabase
 from .game_service import GameService
+from .game_service_client import GameServiceClient
 from .gameconnection import GameConnection
 from .geoip_service import GeoIpService
 from .ladder_service import LadderService
@@ -151,6 +152,7 @@ __all__ = (
     "ConfigurationService",
     "GameConnection",
     "GameService",
+    "GameServiceClient",
     "GameStatsService",
     "GeoIpService",
     "LadderService",

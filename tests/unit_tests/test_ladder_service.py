@@ -4,12 +4,22 @@ from unittest import mock
 import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
+from sqlalchemy import func, select
 
 from server import LadderService
-from server.db.models import matchmaker_queue, matchmaker_queue_map_pool
+from server.db.models import (
+    game_stats,
+    matchmaker_queue,
+    matchmaker_queue_game,
+    matchmaker_queue_map_pool
+)
 from server.exceptions import DisabledError
-from server.games import LadderGame
-from server.games.ladder_game import GameClosedError
+from server.game_service_client import (
+    GameLaunchFailure,
+    GameLaunchRejectedError,
+    GameServiceError,
+    PlayerLaunchParameters
+)
 from server.ladder_service import game_name
 from server.matchmaker import MapPool, MatchmakerQueue, MatchmakerQueueMapPool
 from server.players import PlayerState
@@ -21,17 +31,33 @@ from tests.utils import autocontext, exhaust_callbacks, fast_forward
 from .strategies import st_players
 
 
+def set_session(player, session_id=None):
+    """Mocked lobby connections don't have the `session` instance attribute"""
+    player.lobby_connection.session = (
+        session_id if session_id is not None else 100 + player.id
+    )
+    return player
+
+
+def launch_parameters(game_service_client) -> list[PlayerLaunchParameters]:
+    return list(
+        game_service_client.request_game_launch.call_args.kwargs["players"]
+    )
+
+
 async def test_queue_initialization(
     database,
     game_service,
     violation_service,
     veto_service,
+    game_service_client,
 ):
     ladder_service = LadderService(
         database,
         game_service,
         violation_service,
         veto_service,
+        game_service_client,
     )
 
     def make_mock_queue(*args, **kwargs):
@@ -51,6 +77,8 @@ async def test_queue_initialization(
         for queue in ladder_service.queues.values():
             queue.initialize.assert_called_once()
 
+    await ladder_service.shutdown()
+
 
 async def test_load_from_database(ladder_service, queue_factory):
     # Insert some outdated data
@@ -66,6 +94,9 @@ async def test_load_from_database(ladder_service, queue_factory):
         assert queue.name == "ladder1v1"
         assert queue.get_game_options() is None
         assert queue.rating_type == "ladder_1v1"
+        assert queue.leaderboard_id == 2
+        assert queue.featured_mod == "ladder1v1"
+        assert queue.featured_mod_id == 6
         assert queue.rating_peak == 1000.0
         assert len(queue.map_pools) == 3
         assert list(queue.map_pools[1][1].maps.values()) == [
@@ -106,6 +137,8 @@ async def test_load_from_database(ladder_service, queue_factory):
 
         queue = ladder_service.queues["tmm2v2"]
         assert queue.rating_type == "tmm_2v2"
+        assert queue.leaderboard_id == 3
+        assert queue.featured_mod_id == 1
         assert queue.rating_peak == 1100.0
 
         queue = ladder_service.queues["gameoptions"]
@@ -150,139 +183,128 @@ async def test_load_from_database_new_data(ladder_service, database):
     player2=st_players("p2", player_id=2, lobby_connection_spec="mock")
 )
 @settings(deadline=None)
-@autocontext("ladder_and_game_service_context", "monkeypatch_context")
+@autocontext("ladder_and_game_service_context")
 async def test_start_game_1v1(
     ladder_and_game_service,
-    monkeypatch,
     player1,
     player2
 ):
-    ladder_service, game_service = ladder_and_game_service
+    ladder_service, _ = ladder_and_game_service
+    game_service_client = ladder_service.game_service_client
+    game_service_client.reset_mock()
     queue = ladder_service.queues["ladder1v1"]
-
-    monkeypatch.setattr(LadderGame, "wait_hosted", mock.AsyncMock())
-    monkeypatch.setattr(LadderGame, "wait_launched", mock.AsyncMock())
-    monkeypatch.setattr(LadderGame, "timeout_game", mock.AsyncMock())
+    set_session(player1)
+    set_session(player2)
 
     await ladder_service.start_game([player1], [player2], queue)
 
-    game = game_service[game_service.game_id_counter]
-
-    assert player1.lobby_connection.write_launch_game.called
-    # TODO: Once client supports `match_cancelled` change this to `assert not`
-    assert player2.lobby_connection.write_launch_game.called
-    assert isinstance(game, LadderGame)
-    assert game.rating_type == queue.rating_type
-    assert game.max_players == 2
-
-    LadderGame.wait_launched.assert_called_once()
+    game_service_client.request_game_launch.assert_called_once_with(
+        game_title=game_name([player1], [player2]),
+        map_name=mock.ANY,
+        game_type="matchmaker",
+        game_options={},
+        leaderboard_id=2,
+        featured_mod_id=6,
+        host_id=1,
+        players=mock.ANY,
+    )
+    assert sorted(
+        launch_parameters(game_service_client),
+        key=lambda p: p.player_id
+    ) == [
+        PlayerLaunchParameters(101, 1, mock.ANY, mock.ANY, "uef"),
+        PlayerLaunchParameters(102, 2, mock.ANY, mock.ANY, "uef"),
+    ]
+    game_service_client.wait_for_launch_result.assert_called_once_with(
+        41956, mock.ANY
+    )
+    # The game service sends the launch message, not this server
+    player1.lobby_connection.write_launch_game.assert_not_called()
+    player2.lobby_connection.write_launch_game.assert_not_called()
 
 
 async def test_start_game_with_game_options(
     ladder_service,
-    game_service,
-    monkeypatch,
+    game_service_client,
     player_factory
 ):
     queue = ladder_service.queues["gameoptions"]
-    p1 = player_factory("Dostya", player_id=1, lobby_connection_spec="auto")
-    p2 = player_factory("Rhiza", player_id=2, lobby_connection_spec="auto")
-
-    monkeypatch.setattr(LadderGame, "wait_hosted", mock.AsyncMock())
-    monkeypatch.setattr(LadderGame, "wait_launched", mock.AsyncMock())
-    monkeypatch.setattr(LadderGame, "timeout_game", mock.AsyncMock())
+    p1 = set_session(player_factory("Dostya", player_id=1, lobby_connection_spec="auto"))
+    p2 = set_session(player_factory("Rhiza", player_id=2, lobby_connection_spec="auto"))
 
     # We're cheating a little bit here for simplicity of the test. The queue
     # is actually set up to be 3v3 but `start_game` doesn't care.
     await ladder_service.start_game([p1], [p2], queue)
 
-    game = game_service[game_service.game_id_counter]
+    kwargs = game_service_client.request_game_launch.call_args.kwargs
+    assert kwargs["game_options"] == {
+        "Share": "ShareUntilDeath",
+        "UnitCap": "500",
+    }
+    assert kwargs["leaderboard_id"] == 1
+    assert kwargs["featured_mod_id"] == 1
 
-    assert game.rating_type == queue.rating_type
-    assert game.max_players == 2
-    assert game.game_options["Share"] == "ShareUntilDeath"
-    assert game.game_options["UnitCap"] == 500
 
-    LadderGame.wait_launched.assert_called_once()
-
-
-@fast_forward(65)
-async def test_start_game_timeout(
+async def test_start_game_success(
     ladder_service: LadderService,
+    game_service_client,
+    database,
     player_factory,
-    monkeypatch
 ):
-    queue = ladder_service.queues["ladder1v1"]
-    p1 = player_factory("Dostya", player_id=1, lobby_connection_spec="auto")
-    p2 = player_factory("Rhiza", player_id=2, lobby_connection_spec="auto")
+    async with database.acquire() as conn:
+        await conn.execute(game_stats.insert().values(
+            id=41956,
+            startTime=func.now(),
+            gameType="DEMORALIZATION",
+            gameMod=6,
+            host=1,
+            gameName="Matchmaker game",
+            validity=0,
+        ))
 
-    monkeypatch.setattr(LadderGame, "timeout_game", mock.AsyncMock())
-    monkeypatch.setattr(LadderGame, "on_game_finish", mock.AsyncMock())
+    queue = ladder_service.queues["ladder1v1"]
+    p1 = set_session(player_factory("Dostya", player_id=1, lobby_connection_spec="auto"))
+    p2 = set_session(player_factory("Rhiza", player_id=2, lobby_connection_spec="auto"))
+    p1.state = PlayerState.STARTING_AUTOMATCH
+    p2.state = PlayerState.STARTING_AUTOMATCH
 
     await ladder_service.start_game([p1], [p2], queue)
+    await exhaust_callbacks()
 
-    LadderGame.timeout_game.assert_called_once()
-    LadderGame.on_game_finish.assert_called()
-    p1_calls = [
-        mock.call({
-            "command": "match_cancelled",
-            "game_id": 41956
-        }),
-        mock.call({
-            "command": "search_violation",
-            "count": 1,
-            "time": mock.ANY
-        }),
-        mock.call({
-            "command": "notice",
-            "style": "info",
-            "text": (
-                "You have caused a matchmaking connection failure 1 time(s). "
-                "Multiple failures result in temporary time-outs from matchmaker. "
-                "Please seek support on the forums or discord for persistent issues."
-            )
-        })
-    ]
-    p1.lobby_connection.write.assert_has_calls(p1_calls)
-    p2.lobby_connection.write.assert_called_once_with({
-        "command": "match_cancelled",
-        "game_id": 41956
-    })
-    assert p1.lobby_connection.write_launch_game.called
-    # TODO: Once client supports `match_cancelled` change this to `assert not`
-    assert p2.lobby_connection.write_launch_game.called
+    p1.lobby_connection.write.assert_not_called()
+    p2.lobby_connection.write.assert_not_called()
+    # The game service keeps track of them from here on
     assert p1.state is PlayerState.IDLE
     assert p2.state is PlayerState.IDLE
+    # The launch consumed their locks
+    game_service_client.release_player_lock.assert_not_called()
+
+    async with database.acquire() as conn:
+        result = await conn.execute(
+            select(matchmaker_queue_game.c.matchmaker_queue_id)
+            .where(matchmaker_queue_game.c.game_stats_id == 41956)
+        )
+        assert [row.matchmaker_queue_id for row in result] == [queue.id]
 
 
-@fast_forward(200)
-async def test_start_game_timeout_on_send(
+async def test_start_game_launch_failure(
     ladder_service: LadderService,
+    game_service_client,
     player_factory,
-    monkeypatch
 ):
     queue = ladder_service.queues["ladder1v1"]
-    p1 = player_factory("Dostya", player_id=1, lobby_connection_spec="auto")
-    p2 = player_factory("Rhiza", player_id=2, lobby_connection_spec="auto")
-
-    monkeypatch.setattr(LadderGame, "timeout_game", mock.AsyncMock())
-    monkeypatch.setattr(LadderGame, "on_game_finish", mock.AsyncMock())
-
-    async def wait_forever(*args, **kwargs):
-        await asyncio.sleep(1000)
-    # Even though launch_game isn't called by start_game, these mocks are
-    # important for the test in case someone refactors the code to call it.
-    p1.lobby_connection.launch_game.side_effect = wait_forever
-    p2.lobby_connection.launch_game.side_effect = wait_forever
-
-    await asyncio.wait_for(
-        ladder_service.start_game([p1], [p2], queue),
-        timeout=150
+    p1 = set_session(player_factory("Dostya", player_id=1, lobby_connection_spec="auto"))
+    p2 = set_session(player_factory("Rhiza", player_id=2, lobby_connection_spec="auto"))
+    p1.state = PlayerState.STARTING_AUTOMATCH
+    p2.state = PlayerState.STARTING_AUTOMATCH
+    game_service_client.wait_for_launch_result.side_effect = None
+    game_service_client.wait_for_launch_result.return_value = (
+        GameLaunchFailure(41956, frozenset({1}))
     )
 
-    LadderGame.timeout_game.assert_called_once()
-    LadderGame.on_game_finish.assert_called()
-    p1_calls = [
+    await ladder_service.start_game([p1], [p2], queue)
+
+    p1.lobby_connection.write.assert_has_calls([
         mock.call({
             "command": "match_cancelled",
             "game_id": 41956
@@ -301,76 +323,96 @@ async def test_start_game_timeout_on_send(
                 "Please seek support on the forums or discord for persistent issues."
             )
         })
-    ]
-    p1.lobby_connection.write.assert_has_calls(p1_calls)
+    ])
     p2.lobby_connection.write.assert_called_once_with({
         "command": "match_cancelled",
         "game_id": 41956
     })
-    assert p1.lobby_connection.write_launch_game.called
-
-
-async def test_start_game_game_closed_by_guest(
-    ladder_service: LadderService,
-    player_factory,
-    monkeypatch
-):
-    queue = ladder_service.queues["ladder1v1"]
-    p1 = player_factory("Dostya", player_id=1, lobby_connection_spec="auto")
-    p2 = player_factory("Rhiza", player_id=2, lobby_connection_spec="auto")
-
-    monkeypatch.setattr(LadderGame, "wait_hosted", mock.AsyncMock())
-    monkeypatch.setattr(LadderGame, "timeout_game", mock.AsyncMock())
-    monkeypatch.setattr(LadderGame, "wait_launched", mock.AsyncMock(side_effect=GameClosedError))
-    monkeypatch.setattr(LadderGame, "on_game_finish", mock.AsyncMock())
-
-    await ladder_service.start_game([p1], [p2], queue)
-
-    LadderGame.on_game_finish.assert_called()
-    p1.lobby_connection.write.assert_called_once_with({
-        "command": "match_cancelled",
-        "game_id": 41956
-    })
-    p2.lobby_connection.write.assert_called_once_with({
-        "command": "match_cancelled",
-        "game_id": 41956
-    })
-    assert p1.lobby_connection.write_launch_game.called
-    assert p2.lobby_connection.write_launch_game.called
     assert p1.state is PlayerState.IDLE
     assert p2.state is PlayerState.IDLE
 
 
-async def test_start_game_game_closed_by_host(
+async def test_start_game_launch_rejected(
     ladder_service: LadderService,
+    game_service_client,
     player_factory,
-    monkeypatch
 ):
     queue = ladder_service.queues["ladder1v1"]
-    p1 = player_factory("Dostya", player_id=1, lobby_connection_spec="auto")
-    p2 = player_factory("Rhiza", player_id=2, lobby_connection_spec="auto")
+    p1 = set_session(player_factory("Dostya", player_id=1, lobby_connection_spec="auto"))
+    p2 = set_session(player_factory("Rhiza", player_id=2, lobby_connection_spec="auto"))
+    p1.state = PlayerState.STARTING_AUTOMATCH
+    p2.state = PlayerState.STARTING_AUTOMATCH
+    game_service_client.request_game_launch.side_effect = GameLaunchRejectedError()
 
-    monkeypatch.setattr(LadderGame, "wait_hosted", mock.AsyncMock(side_effect=GameClosedError))
-    monkeypatch.setattr(LadderGame, "timeout_game", mock.AsyncMock())
-    monkeypatch.setattr(LadderGame, "wait_launched", mock.AsyncMock())
-    monkeypatch.setattr(LadderGame, "on_game_finish", mock.AsyncMock())
+    await ladder_service.start_game([p1], [p2], queue)
+    await exhaust_callbacks()
+
+    game_service_client.wait_for_launch_result.assert_not_called()
+    for player in (p1, p2):
+        player.lobby_connection.write.assert_called_once_with({
+            "command": "match_cancelled",
+            "game_id": None
+        })
+        assert player.state is PlayerState.IDLE
+    game_service_client.release_player_lock.assert_has_calls([
+        mock.call(1, "matchmaker"),
+        mock.call(2, "matchmaker"),
+    ], any_order=True)
+
+
+@pytest.mark.parametrize("failure", (
+    GameServiceError("no reply"),
+    asyncio.TimeoutError(),
+))
+async def test_start_game_no_launch_result(
+    ladder_service: LadderService,
+    game_service_client,
+    player_factory,
+    failure,
+):
+    queue = ladder_service.queues["ladder1v1"]
+    p1 = set_session(player_factory("Dostya", player_id=1, lobby_connection_spec="auto"))
+    p2 = set_session(player_factory("Rhiza", player_id=2, lobby_connection_spec="auto"))
+    game_service_client.wait_for_launch_result.side_effect = failure
 
     await ladder_service.start_game([p1], [p2], queue)
 
-    LadderGame.on_game_finish.assert_called()
+    for player in (p1, p2):
+        # Nobody is to blame, so no violations
+        player.lobby_connection.write.assert_called_once_with({
+            "command": "match_cancelled",
+            "game_id": 41956
+        })
+
+
+async def test_start_game_player_not_connected(
+    ladder_service: LadderService,
+    game_service_client,
+    player_factory,
+):
+    queue = ladder_service.queues["ladder1v1"]
+    p1 = set_session(player_factory("Dostya", player_id=1, lobby_connection_spec="auto"))
+    p2 = player_factory("Rhiza", player_id=2)
+    p2.write_message = mock.Mock()
+
+    await ladder_service.start_game([p1], [p2], queue)
+    await exhaust_callbacks()
+
+    game_service_client.request_game_launch.assert_not_called()
     p1.lobby_connection.write.assert_called_once_with({
         "command": "match_cancelled",
-        "game_id": 41956
+        "game_id": None
     })
-    p2.lobby_connection.write.assert_called_once_with({
-        "command": "match_cancelled",
-        "game_id": 41956
+    p2.write_message.assert_any_call({
+        "command": "search_violation",
+        "count": 1,
+        "time": mock.ANY
     })
-    assert p1.lobby_connection.write_launch_game.called
-    # TODO: Once client supports `match_cancelled` change this to `assert not`
-    assert p2.lobby_connection.write_launch_game.called
-    assert p1.state is PlayerState.IDLE
-    assert p2.state is PlayerState.IDLE
+    # The locks were never consumed by a launch
+    game_service_client.release_player_lock.assert_has_calls([
+        mock.call(1, "matchmaker"),
+        mock.call(2, "matchmaker"),
+    ], any_order=True)
 
 
 @given(
@@ -380,21 +422,20 @@ async def test_start_game_game_closed_by_host(
     player4=st_players("p4", player_id=4, lobby_connection_spec="mock")
 )
 @settings(deadline=None)
-@autocontext("ladder_and_game_service_context", "monkeypatch_context")
+@autocontext("ladder_and_game_service_context")
 async def test_start_game_with_teams(
     ladder_and_game_service,
-    monkeypatch,
     player1,
     player2,
     player3,
     player4
 ):
-    ladder_service, game_service = ladder_and_game_service
+    ladder_service, _ = ladder_and_game_service
+    game_service_client = ladder_service.game_service_client
+    game_service_client.reset_mock()
     queue = ladder_service.queues["tmm2v2"]
-
-    monkeypatch.setattr(LadderGame, "wait_hosted", mock.AsyncMock())
-    monkeypatch.setattr(LadderGame, "wait_launched", mock.AsyncMock())
-    monkeypatch.setattr(LadderGame, "timeout_game", mock.AsyncMock())
+    for player in (player1, player2, player3, player4):
+        set_session(player)
 
     await ladder_service.start_game(
         [player1, player3],
@@ -402,17 +443,16 @@ async def test_start_game_with_teams(
         queue
     )
 
-    game = game_service[game_service.game_id_counter]
-
-    assert player1.lobby_connection.write_launch_game.called
-    assert player2.lobby_connection.write_launch_game.called
-    assert player3.lobby_connection.write_launch_game.called
-    assert player4.lobby_connection.write_launch_game.called
-    assert isinstance(game, LadderGame)
-    assert game.rating_type == queue.rating_type
-    assert game.max_players == 4
-
-    LadderGame.wait_launched.assert_called_once()
+    kwargs = game_service_client.request_game_launch.call_args.kwargs
+    assert kwargs["host_id"] == 1
+    assert kwargs["leaderboard_id"] == 3
+    parameters = {p.player_id: p for p in launch_parameters(game_service_client)}
+    assert parameters.keys() == {1, 2, 3, 4}
+    assert parameters[1].team == parameters[3].team
+    assert parameters[2].team == parameters[4].team
+    assert {parameters[1].team, parameters[2].team} == {2, 3}
+    assert sorted(p.map_position for p in parameters.values()) == [1, 2, 3, 4]
+    assert all(p.session_id == 100 + p.player_id for p in parameters.values())
 
 
 @given(
@@ -438,20 +478,23 @@ async def test_start_game_with_teams(
     )
 )
 @settings(deadline=None)
-@autocontext("ladder_and_game_service_context", "monkeypatch_context")
+@autocontext("ladder_and_game_service_context")
 async def test_start_game_start_spots(
     ladder_and_game_service,
-    monkeypatch,
     queue_factory,
     team1,
     team2
 ):
-    ladder_service, game_service = ladder_and_game_service
+    ladder_service, _ = ladder_and_game_service
+    game_service_client = ladder_service.game_service_client
+    game_service_client.reset_mock()
     queue = queue_factory(
         "test_3v3",
         mod="faf",
         team_size=3,
-        rating_type=RatingType.GLOBAL
+        rating_type=RatingType.GLOBAL,
+        featured_mod_id=1,
+        leaderboard_id=1,
     )
     queue.add_map_pool(
         MatchmakerQueueMapPool(
@@ -461,19 +504,24 @@ async def test_start_game_start_spots(
             max_rating=None,
         ),
     )
+    for player in team1 + team2:
+        # lobby_connection is a weak reference, so keep the mock alive
+        player._owned_lobby_connection = mock.Mock()
+        player.lobby_connection = player._owned_lobby_connection
+        player.lobby_connection.session = player.id
 
-    monkeypatch.setattr(LadderGame, "wait_hosted", mock.AsyncMock())
-    monkeypatch.setattr(LadderGame, "wait_launched", mock.AsyncMock())
     await ladder_service.start_game(team1, team2, queue)
 
-    game = game_service[game_service.game_id_counter]
+    kwargs = game_service_client.request_game_launch.call_args.kwargs
+    assert kwargs["map_name"] == "scmp_007"
+    start_spots = {
+        p.player_id: p.map_position
+        for p in launch_parameters(game_service_client)
+    }
 
-    def get_start_spot(player_id) -> int:
-        return game.get_player_option(player_id, "StartSpot")
-
-    assert get_start_spot(1) == get_start_spot(2) - 1
-    assert get_start_spot(3) == get_start_spot(4) - 1
-    assert get_start_spot(5) == get_start_spot(6) - 1
+    assert start_spots[1] == start_spots[2] - 1
+    assert start_spots[3] == start_spots[4] - 1
+    assert start_spots[5] == start_spots[6] - 1
 
 
 async def test_write_rating_progress(ladder_service: LadderService, player_factory):
@@ -1244,3 +1292,248 @@ async def test_graceful_shutdown_clears_queues(
 
     assert ladder_service.queues["ladder1v1"]._is_running is False
     assert ladder_service.queues["tmm2v2"]._is_running is False
+
+
+async def test_start_search_locks_players(
+    ladder_service: LadderService,
+    game_service_client,
+    player_factory,
+):
+    p1 = player_factory("Dostya", player_id=1, ladder_rating=(1000, 10))
+    p2 = player_factory("Rhiza", player_id=2, ladder_rating=(1000, 10))
+
+    ladder_service.start_search([p1, p2], "ladder1v1")
+    search = ladder_service._searches[p1]["ladder1v1"]
+    await exhaust_callbacks()
+
+    game_service_client.acquire_player_lock.assert_has_calls([
+        mock.call(1, "matchmaker", 60),
+        mock.call(2, "matchmaker", 60),
+    ], any_order=True)
+    assert search in ladder_service.queues["ladder1v1"]._queue
+
+
+async def test_start_search_lock_rejected(
+    ladder_service: LadderService,
+    game_service_client,
+    player_factory,
+):
+    p1 = player_factory("Dostya", player_id=1, ladder_rating=(1000, 10))
+    p2 = player_factory("Rhiza", player_id=2, ladder_rating=(1000, 10))
+    p1.write_message = mock.Mock()
+    p2.write_message = mock.Mock()
+    game_service_client.acquire_player_lock.side_effect = (
+        lambda player_id, *_: player_id != 2
+    )
+
+    ladder_service.start_search([p1, p2], "ladder1v1")
+    search = ladder_service._searches[p1]["ladder1v1"]
+    await exhaust_callbacks()
+
+    assert search.is_cancelled
+    assert search not in ladder_service.queues["ladder1v1"]._queue
+    assert not ladder_service._searches[p1]
+    assert not ladder_service._searches[p2]
+    for player in (p1, p2):
+        assert player.state is PlayerState.IDLE
+        player.write_message.assert_has_calls([
+            mock.call({
+                "command": "notice",
+                "style": "info",
+                "text": (
+                    "Unable to join the ladder1v1 queue: Rhiza can't be "
+                    "matched while in another game."
+                )
+            }),
+            mock.call({
+                "command": "search_info",
+                "queue_name": "ladder1v1",
+                "state": "stop"
+            }),
+        ])
+    # Release the lock granted to the other player
+    game_service_client.release_player_lock.assert_any_call(1, "matchmaker")
+
+
+async def test_start_search_game_service_unavailable(
+    ladder_service: LadderService,
+    game_service_client,
+    player_factory,
+):
+    p1 = player_factory("Dostya", player_id=1, ladder_rating=(1000, 10))
+    p1.write_message = mock.Mock()
+    game_service_client.acquire_player_lock.side_effect = GameServiceError()
+
+    ladder_service.start_search([p1], "ladder1v1")
+    search = ladder_service._searches[p1]["ladder1v1"]
+    await exhaust_callbacks()
+
+    assert search.is_cancelled
+    assert search not in ladder_service.queues["ladder1v1"]._queue
+    p1.write_message.assert_any_call({
+        "command": "notice",
+        "style": "info",
+        "text": "Unable to join the ladder1v1 queue right now. Please try again later."
+    })
+
+
+async def test_cancel_search_releases_lock(
+    ladder_service: LadderService,
+    game_service_client,
+    player_factory,
+):
+    p1 = player_factory("Dostya", player_id=1, ladder_rating=(1000, 10))
+
+    ladder_service.start_search([p1], "ladder1v1")
+    await exhaust_callbacks()
+    game_service_client.release_player_lock.assert_not_called()
+
+    ladder_service.cancel_search(p1)
+    await exhaust_callbacks()
+
+    game_service_client.release_player_lock.assert_called_once_with(1, "matchmaker")
+
+
+async def test_cancel_one_of_many_searches_keeps_lock(
+    ladder_service: LadderService,
+    game_service_client,
+    player_factory,
+    queue_factory,
+):
+    ladder_service.queues["tmm2v2"] = queue_factory("tmm2v2")
+    p1 = player_factory("Dostya", player_id=1, ladder_rating=(1000, 10))
+
+    ladder_service.start_search([p1], "ladder1v1")
+    ladder_service.start_search([p1], "tmm2v2")
+    await exhaust_callbacks()
+
+    ladder_service.cancel_search(p1, "tmm2v2")
+    await exhaust_callbacks()
+
+    game_service_client.release_player_lock.assert_not_called()
+
+
+async def test_search_cancelled_while_locking(
+    ladder_service: LadderService,
+    game_service_client,
+    player_factory,
+):
+    p1 = player_factory("Dostya", player_id=1, ladder_rating=(1000, 10))
+    lock_reply = asyncio.Event()
+    requests = []
+
+    async def acquire(player_id, *_):
+        requests.append("acquire")
+        await lock_reply.wait()
+        return True
+
+    async def release(player_id, *_):
+        requests.append("release")
+
+    game_service_client.acquire_player_lock.side_effect = acquire
+    game_service_client.release_player_lock.side_effect = release
+
+    ladder_service.start_search([p1], "ladder1v1")
+    search = ladder_service._searches[p1]["ladder1v1"]
+    await exhaust_callbacks()
+
+    ladder_service.cancel_search(p1)
+    await exhaust_callbacks()
+    # The release waits for the acquire to be answered
+    assert requests == ["acquire"]
+
+    lock_reply.set()
+    await exhaust_callbacks()
+
+    assert requests == ["acquire", "release"]
+    assert search not in ladder_service.queues["ladder1v1"]._queue
+
+
+async def test_match_found_keeps_lock(
+    ladder_service: LadderService,
+    game_service_client,
+    player_factory,
+):
+    p1 = player_factory("Dostya", player_id=1, ladder_rating=(1000, 10))
+    p2 = player_factory("Rhiza", player_id=2, ladder_rating=(1000, 10))
+    ladder_service.start_game = mock.AsyncMock()
+
+    ladder_service.start_search([p1], "ladder1v1")
+    ladder_service.start_search([p2], "ladder1v1")
+    await exhaust_callbacks()
+
+    ladder_service.on_match_found(
+        ladder_service._searches[p1]["ladder1v1"],
+        ladder_service._searches[p2]["ladder1v1"],
+        ladder_service.queues["ladder1v1"]
+    )
+    await exhaust_callbacks()
+
+    # The launch consumes the locks
+    game_service_client.release_player_lock.assert_not_called()
+
+
+async def test_renew_player_locks(
+    ladder_service: LadderService,
+    game_service_client,
+    player_factory,
+):
+    p1 = player_factory("Dostya", player_id=1, ladder_rating=(1000, 10))
+    p2 = player_factory("Rhiza", player_id=2, ladder_rating=(1000, 10))
+
+    ladder_service.start_search([p1], "ladder1v1")
+    ladder_service.start_search([p2], "ladder1v1")
+    await exhaust_callbacks()
+    ladder_service.cancel_search(p2)
+    await exhaust_callbacks()
+    game_service_client.acquire_player_lock.reset_mock()
+
+    await ladder_service._renew_player_locks()
+
+    game_service_client.acquire_player_lock.assert_called_once_with(
+        1, "matchmaker", 60
+    )
+    assert ladder_service._searches[p1]
+
+
+async def test_renew_player_locks_rejected_cancels_search(
+    ladder_service: LadderService,
+    game_service_client,
+    player_factory,
+):
+    p1 = player_factory("Dostya", player_id=1, ladder_rating=(1000, 10))
+    p1.write_message = mock.Mock()
+
+    ladder_service.start_search([p1], "ladder1v1")
+    search = ladder_service._searches[p1]["ladder1v1"]
+    await exhaust_callbacks()
+    game_service_client.acquire_player_lock.return_value = False
+
+    await ladder_service._renew_player_locks()
+
+    assert search.is_cancelled
+    assert not ladder_service._searches[p1]
+    assert p1.state is PlayerState.IDLE
+    p1.write_message.assert_any_call({
+        "command": "search_info",
+        "queue_name": "ladder1v1",
+        "state": "stop"
+    })
+
+
+async def test_renew_player_locks_unavailable_keeps_search(
+    ladder_service: LadderService,
+    game_service_client,
+    player_factory,
+):
+    p1 = player_factory("Dostya", player_id=1, ladder_rating=(1000, 10))
+
+    ladder_service.start_search([p1], "ladder1v1")
+    search = ladder_service._searches[p1]["ladder1v1"]
+    await exhaust_callbacks()
+    game_service_client.acquire_player_lock.side_effect = GameServiceError()
+
+    await ladder_service._renew_player_locks()
+
+    assert not search.is_cancelled
+    assert ladder_service._searches[p1]["ladder1v1"] is search

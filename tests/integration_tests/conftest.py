@@ -55,6 +55,7 @@ async def ladder_service(
         game_service,
         violation_service,
         veto_service,
+        game_service_client,
 ):
     mocker.patch("server.matchmaker.pop_timer.config.QUEUE_POP_TIME_MAX", 1)
     ladder_service = LadderService(
@@ -62,6 +63,7 @@ async def ladder_service(
         game_service,
         violation_service,
         veto_service,
+        game_service_client,
     )
     await ladder_service.initialize()
     yield ladder_service
@@ -667,7 +669,7 @@ async def _connect_and_sign_in(
 
     res = await server_context.declare_queue_and_consume(
         exchange_name=config.CLIENT_EXCHANGE_NAME,
-        routing_keys=["#"],
+        routing_keys=["outbound.#"],
         callback=_on_outbound_message,
         exclusive=True,
         auto_delete=True,

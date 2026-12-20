@@ -167,6 +167,21 @@ class ConfigurationStore:
         # How many previous queue sizes to consider
         self.QUEUE_POP_TIME_MOVING_AVG_SIZE = 5
 
+        # Matchmaker games are launched by the faf-game-service. Players are
+        # locked for this game type there while they search.
+        self.MATCHMAKER_GAME_TYPE = "matchmaker"
+        # Seconds until a player's matchmaker lock expires unless renewed. A
+        # lost lobby instance can keep a player locked for at most this long.
+        self.MATCHMAKER_LOCK_EXPIRY = 60
+        # Seconds between renewals of the locks of searching players
+        self.MATCHMAKER_LOCK_RENEWAL_INTERVAL = 20
+        # Seconds to wait for the game service to report whether a launched
+        # matchmaker game started. The game service times out the launch
+        # itself; this only guards against a lost result.
+        self.MATCHMAKER_LAUNCH_RESULT_TIMEOUT = 300
+        # Seconds to wait for the game service to answer a request
+        self.GAME_SERVICE_REQUEST_TIMEOUT = 10
+
         self.LADDER_VIOLATIONS_ENABLED = True
         # How many violations are needed to trigger a temporary ban from queuing
         self.LADDER_VIOLATIONS_BAN_THRESHOLD = 2
