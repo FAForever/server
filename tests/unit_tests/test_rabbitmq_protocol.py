@@ -83,7 +83,7 @@ async def test_send_message_publishes_via_message_queue_service():
 
     mq_service.publish.assert_awaited_once_with(
         exchange_name=config.CLIENT_EXCHANGE_NAME,
-        routing="",
+        routing="outbound",
         payload={"message": {"command": "login", "user": "alice"}, "target": {"@type": "session", "session_id": 0}},
         delivery_mode=DeliveryMode.NOT_PERSISTENT,
     )
@@ -104,7 +104,7 @@ async def test_send_messages_publishes_all():
 
     mq_service.publish_many.assert_awaited_once_with(
         exchange_name=config.CLIENT_EXCHANGE_NAME,
-        routing="",
+        routing="outbound",
         payloads=[{"message": {"a": 1}, "target": {"@type": "session", "session_id": 0}}, {"message": {"b": 2}, "target": {"@type": "session", "session_id": 0}}, {"message": {"c": 3}, "target": {"@type": "session", "session_id": 0}}],
         delivery_mode=DeliveryMode.NOT_PERSISTENT,
     )
@@ -125,7 +125,7 @@ async def test_write_message_and_drain():
 
     mq_service.publish.assert_awaited_once_with(
         exchange_name=config.CLIENT_EXCHANGE_NAME,
-        routing="",
+        routing="outbound",
         payload={"message": {"command": "ping"}, "target": {"@type": "session", "session_id": 0}},
         delivery_mode=DeliveryMode.NOT_PERSISTENT,
     )
@@ -146,7 +146,7 @@ async def test_write_messages_and_drain():
 
     mq_service.publish_many.assert_awaited_once_with(
         exchange_name=config.CLIENT_EXCHANGE_NAME,
-        routing="",
+        routing="outbound",
         payloads=[{"message": {"msg": 1}, "target": {"@type": "session", "session_id": 0}}, {"message": {"msg": 2}, "target": {"@type": "session", "session_id": 0}}],
         delivery_mode=DeliveryMode.NOT_PERSISTENT,
     )
@@ -199,7 +199,7 @@ async def test_send_raw():
 
     mq_service.publish.assert_awaited_once_with(
         exchange_name=config.CLIENT_EXCHANGE_NAME,
-        routing="",
+        routing="outbound",
         payload={"message": {"raw": "data"}, "target": {"@type": "session", "session_id": 0}},
         delivery_mode=DeliveryMode.NOT_PERSISTENT,
     )
