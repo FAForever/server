@@ -314,7 +314,12 @@ class GameServiceClient(Service):
             if payload is None:
                 return
 
-            future = self._pending_replies.get(payload.get("request_id"))
+            request_id = payload.get("request_id")
+            future = (
+                self._pending_replies.get(request_id)
+                if isinstance(request_id, str)
+                else None
+            )
             if future is None:
                 self._logger.debug(
                     "Dropping game service reply nobody is waiting for: %s",

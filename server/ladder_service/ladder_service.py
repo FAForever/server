@@ -873,9 +873,23 @@ class LadderService(Service):
         - `GameServiceError` if the game service didn't answer
         """
         players = [slot.player for slot in player_slots]
-        not_connected = [
-            player for player in players if player.lobby_connection is None
-        ]
+        not_connected = []
+        launch_parameters = []
+        for slot in player_slots:
+            # The connection is a weak reference, so read it only once
+            connection = slot.player.lobby_connection
+            if connection is None:
+                not_connected.append(slot.player)
+                continue
+
+            launch_parameters.append(PlayerLaunchParameters(
+                session_id=connection.session,
+                player_id=slot.player.id,
+                map_position=slot.map_position,
+                team=slot.team,
+                faction=slot.player.faction.name,
+            ))
+
         if not_connected:
             raise NotConnectedError(not_connected)
 
@@ -883,17 +897,6 @@ class LadderService(Service):
             raise RuntimeError(
                 f"Queue {queue.name} has no featured mod or leaderboard id"
             )
-
-        launch_parameters = [
-            PlayerLaunchParameters(
-                session_id=slot.player.lobby_connection.session,
-                player_id=slot.player.id,
-                map_position=slot.map_position,
-                team=slot.team,
-                faction=slot.player.faction.name,
-            )
-            for slot in player_slots
-        ]
         game_options = {
             key: str(value)
             for key, value in (queue.get_game_options() or {}).items()
