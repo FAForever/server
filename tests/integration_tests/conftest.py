@@ -45,6 +45,7 @@ from tests.utils import exhaust_callbacks
 
 from .fake_game_service import FakeGameService
 
+
 @pytest.fixture
 def mock_games():
     return mock.create_autospec(GameService)
