@@ -398,6 +398,37 @@ def test_queue_multiple_map_pools(
         assert queue.get_map_pool_for_rating(rating) is None
 
 
+@given(
+    bound=st.integers(min_value=-5000, max_value=5000),
+    offset=st.floats(min_value=-2, max_value=3)
+)
+def test_queue_map_pools_no_gap_between_bounds(queue_factory, bound, offset):
+    """Ratings have decimals, but the bounds of the map pools don't."""
+    queue = queue_factory()
+    lower_pool = MapPool(0, "lower")
+    upper_pool = MapPool(1, "upper")
+    queue.add_map_pool(
+        MatchmakerQueueMapPool(
+            id=1,
+            map_pool=lower_pool,
+            min_rating=None,
+            max_rating=bound,
+        )
+    )
+    queue.add_map_pool(
+        MatchmakerQueueMapPool(
+            id=2,
+            map_pool=upper_pool,
+            min_rating=bound + 1,
+            max_rating=None,
+        )
+    )
+
+    rating = bound + offset
+    expected_pool = lower_pool if rating < bound + 1 else upper_pool
+    assert queue.get_map_pool_for_rating(rating) is expected_pool
+
+
 async def test_queue_many(matchmaker_queue, player_factory):
     p1, p2, p3 = player_factory("Dostya", ladder_rating=(2200, 150)), \
         player_factory("Brackman", ladder_rating=(1500, 150)), \
