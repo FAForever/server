@@ -225,9 +225,9 @@ class LobbyConnection:
             await self.send({
                 "command": "notice",
                 "style": "error",
-                "text": e.message()
+                **e.message,
             })
-            await self.abort(e.message())
+            await self.abort(e.ban_reason)
         except ClientError as e:
             self._logger.warning(
                 "ClientError[%s]: %s",
