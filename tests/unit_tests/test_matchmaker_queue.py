@@ -403,7 +403,7 @@ def test_queue_multiple_map_pools(
     offset=st.floats(min_value=-2, max_value=3)
 )
 def test_queue_map_pools_no_gap_between_bounds(queue_factory, bound, offset):
-    """ Ratings have decimals, but the bounds of the map pools don't. """
+    """Ratings have decimals, but the bounds of the map pools don't."""
     queue = queue_factory()
     lower_pool = MapPool(0, "lower")
     upper_pool = MapPool(1, "upper")
