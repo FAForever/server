@@ -20,6 +20,7 @@ from server.broadcast_service import BroadcastService
 from server.config import TRACE, config
 from server.db import FAFDatabase
 from server.game_service import GameService
+from server.game_service_client import GameLaunchSuccess, GameServiceClient
 from server.games import (
     CoopGame,
     FeaturedModType,
@@ -367,6 +368,26 @@ async def geoip_service() -> GeoIpService:
     service.download_geoip_db = mock.AsyncMock()
     await service.initialize()
     return service
+
+
+def make_game_service_client(game_id: int = 41956):
+    """
+    A stand in for the faf-game-service that locks every player and
+    launches every game.
+    """
+    client = mock.create_autospec(GameServiceClient, instance=True)
+    client.acquire_player_lock.return_value = True
+    client.release_player_lock.return_value = None
+    client.request_game_launch.return_value = game_id
+    client.wait_for_launch_result.side_effect = (
+        lambda game_id, timeout: GameLaunchSuccess(game_id)
+    )
+    return client
+
+
+@pytest.fixture
+def game_service_client():
+    return make_game_service_client()
 
 
 @pytest.fixture(scope="session")

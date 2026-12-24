@@ -14,6 +14,7 @@ from server.ladder_service.veto_system import VetoService
 from server.ladder_service.violation_service import ViolationService
 from server.player_service import PlayerService
 from server.protocol import QDataStreamProtocol
+from tests.conftest import make_game_service_client
 
 
 @pytest.fixture(scope="session")
@@ -42,6 +43,7 @@ def ladder_and_game_service_context(
                     game_service,
                     violation_service,
                     veto_service,
+                    make_game_service_client(),
                 )
 
                 await player_service.initialize()
@@ -68,6 +70,7 @@ async def ladder_service(
     game_service,
     violation_service,
     veto_service,
+    game_service_client,
 ):
     mocker.patch("server.matchmaker.pop_timer.config.QUEUE_POP_TIME_MAX", 1)
     ladder_service = LadderService(
@@ -75,6 +78,7 @@ async def ladder_service(
         game_service,
         violation_service,
         veto_service,
+        game_service_client,
     )
     await ladder_service.initialize()
     yield ladder_service

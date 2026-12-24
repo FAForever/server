@@ -57,12 +57,16 @@ class MatchmakerQueue:
         team_size: int = 1,
         params: Optional[dict[str, Any]] = None,
         map_pools: Iterable[MatchmakerQueueMapPool] = (),
+        featured_mod_id: Optional[int] = None,
+        leaderboard_id: Optional[int] = None,
     ):
         self.game_service = game_service
         self.name = name
         self.id = queue_id
         self.featured_mod = featured_mod
+        self.featured_mod_id = featured_mod_id
         self.rating_type = rating_type
+        self.leaderboard_id = leaderboard_id
         self.team_size = team_size
         self.rating_peak = 1000.0
         self.params = params or {}

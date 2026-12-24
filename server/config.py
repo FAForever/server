@@ -93,11 +93,8 @@ class ConfigurationStore:
         self.MQ_SERVER = "127.0.0.1"
         self.MQ_PORT = 5672
         self.MQ_VHOST = "/faf-core"
-        self.MQ_EXCHANGE_NAME = "faf-rabbitmq"
-        self.OUTBOUND_EXCHANGE_NAME = "lobby-message-outbound"
-        self.INBOUND_EXCHANGE_NAME = "lobby-message-inbound"
-        self.SESSION_EXCHANGE_NAME = "lobby-session-state"
-        self.SESSION_REQUEST_EXCHANGE_NAME = "lobby-session-request"
+        self.MQ_EXCHANGE_NAME = "faf-lobby"
+        self.CLIENT_EXCHANGE_NAME = "client-message"
         self.TRACK_PLAYER_STATE = True
         self.CLEAN_EXPIRED_SESSIONS = True
 
@@ -169,6 +166,21 @@ class ConfigurationStore:
         self.QUEUE_POP_DESIRED_MATCHES = 2.5
         # How many previous queue sizes to consider
         self.QUEUE_POP_TIME_MOVING_AVG_SIZE = 5
+
+        # Matchmaker games are launched by the faf-game-service. Players are
+        # locked for this game type there while they search.
+        self.MATCHMAKER_GAME_TYPE = "matchmaker"
+        # Seconds until a player's matchmaker lock expires unless renewed. A
+        # lost lobby instance can keep a player locked for at most this long.
+        self.MATCHMAKER_LOCK_EXPIRY = 60
+        # Seconds between renewals of the locks of searching players
+        self.MATCHMAKER_LOCK_RENEWAL_INTERVAL = 20
+        # Seconds to wait for the game service to report whether a launched
+        # matchmaker game started. The game service times out the launch
+        # itself; this only guards against a lost result.
+        self.MATCHMAKER_LAUNCH_RESULT_TIMEOUT = 300
+        # Seconds to wait for the game service to answer a request
+        self.GAME_SERVICE_REQUEST_TIMEOUT = 10
 
         self.LADDER_VIOLATIONS_ENABLED = True
         # How many violations are needed to trigger a temporary ban from queuing

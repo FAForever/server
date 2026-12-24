@@ -2,173 +2,193 @@ import asyncio
 import math
 import re
 from collections import deque
+from unittest import mock
 
 import pytest
 from sqlalchemy import select
 
 from server import config
-from server.db.models import (
-    game_player_stats,
-    matchmaker_queue,
-    matchmaker_queue_game
-)
+from server.db.models import matchmaker_queue, matchmaker_queue_game
 from tests.utils import fast_forward
 
-from .conftest import connect_and_sign_in, read_until_command
+from .conftest import connect_and_sign_in, read_until, read_until_command
+from .fake_game_service import FakeGameService, LaunchOutcome
 from .test_game import (
-    client_response,
-    idle_response,
-    open_fa,
     queue_player_for_matchmaking,
     queue_players_for_matchmaking,
     queue_temp_players_for_matchmaking,
-    read_until_launched,
-    send_player_options
+    start_search
 )
 
 
+async def read_queue_notice(proto, timeout=10):
+    """Read the notice explaining why the player couldn't join a queue."""
+    return await read_until(
+        proto,
+        lambda msg: (
+            msg["command"] == "notice"
+            and msg["text"].startswith("Unable to join")
+        ),
+        timeout=timeout,
+    )
+
+
+async def wait_for_matchmaker_game(database, game_id, timeout=10):
+    """Wait until the lobby has recorded the game as a matchmaker game."""
+    async def poll():
+        while True:
+            async with database.acquire() as conn:
+                result = await conn.execute(select(
+                    matchmaker_queue.c.technical_name,
+                ).select_from(
+                    matchmaker_queue_game.join(matchmaker_queue)
+                ).where(matchmaker_queue_game.c.game_stats_id == game_id))
+                row = result.fetchone()
+            if row is not None:
+                return row.technical_name
+            await asyncio.sleep(0.1)
+
+    return await asyncio.wait_for(poll(), timeout)
+
+
 @fast_forward(70)
-async def test_game_launch_message(lobby_server):
-    _, proto1, _, proto2 = await queue_players_for_matchmaking(lobby_server)
+async def test_game_launch_request(lobby_server, fake_game_service):
+    player1_id, proto1, player2_id, proto2 = await queue_players_for_matchmaking(
+        lobby_server
+    )
 
     msg1 = await read_until_command(proto1, "game_launch")
-    await open_fa(proto1)
     msg2 = await read_until_command(proto2, "game_launch")
 
-    assert msg2["uid"] == msg1["uid"]
-    assert msg2["mod"] == msg1["mod"]
-    assert msg2["mapname"] == msg1["mapname"]
-    assert msg2["team"] == 3
-    assert msg2["faction"] == 1
-    assert msg2["expected_players"] == msg1["expected_players"]
-    assert msg2["map_position"] == 2
-
-    assert "scmp_015" in msg1["mapname"]
-    del msg1["mapname"]
-    mpmv_id = msg1["map_pool_map_version_id"]
-    assert mpmv_id in [1, 2, 3]
-    assert msg1 == {
-        "command": "game_launch",
-        "args": ["/numgames", 0],
-        "uid": 41956,
-        "mod": "ladder1v1",
-        "name": "ladder1 Vs ladder2",
-        "init_mode": 1,
+    assert len(fake_game_service.launch_requests) == 1
+    request = fake_game_service.launch_requests[0]
+    assert "scmp_015" in request["map_name"]
+    assert request["host_id"] in (player1_id, player2_id)
+    assert sorted(
+        request["player_launch_parameters"],
+        key=lambda player: player["map_position"],
+    ) == [
+        {
+            "session_id": mock.ANY,
+            "player_id": mock.ANY,
+            "map_position": 1,
+            "team": 2,
+            "faction": "uef",
+        },
+        {
+            "session_id": mock.ANY,
+            "player_id": mock.ANY,
+            "map_position": 2,
+            "team": 3,
+            "faction": "uef",
+        },
+    ]
+    assert {
+        player["player_id"] for player in request["player_launch_parameters"]
+    } == {player1_id, player2_id}
+    assert request == {
+        "request_id": mock.ANY,
+        "game_title": "ladder1 Vs ladder2",
+        "map_name": request["map_name"],
         "game_type": "matchmaker",
-        "rating_type": "ladder_1v1",
-        "team": 2,
-        "faction": 1,
-        "expected_players": 2,
-        "map_position": 1,
-        "map_pool_map_version_id": mpmv_id
+        "game_options": {},
+        "leaderboard_id": 2,
+        "featured_mod_id": 6,
+        "host_id": request["host_id"],
+        "player_launch_parameters": mock.ANY,
     }
+
+    # The game service sends the launch to the players
+    assert msg1["uid"] == msg2["uid"] == 41956
+    assert msg1["mapname"] == msg2["mapname"] == request["map_name"]
+    assert msg1["mod"] == "ladder1v1"
+    assert msg1["rating_type"] == "ladder_1v1"
 
 
 @pytest.mark.flaky
 @fast_forward(70)
-async def test_game_launch_message_map_generator(lobby_server):
-    _, proto1, _, proto2 = await queue_players_for_matchmaking(
-        lobby_server,
-        queue_name="neroxis1v1"
-    )
+async def test_game_launch_request_map_generator(lobby_server, fake_game_service):
+    await queue_players_for_matchmaking(lobby_server, queue_name="neroxis1v1")
+    await fake_game_service.wait_for_launch_requests(1)
 
-    msg1 = await read_until_command(proto1, "game_launch")
-    await open_fa(proto1)
-    msg2 = await read_until_command(proto2, "game_launch")
-
-    assert msg1["mapname"] == msg2["mapname"]
     assert re.match(
         "neroxis_map_generator_0.0.0_[0-9a-z]{13}_[0-9a-z]{4}",
-        msg1["mapname"]
+        fake_game_service.launch_requests[0]["map_name"]
     )
 
 
 @fast_forward(70)
-async def test_game_launch_message_game_options(lobby_server, tmp_user):
-    protos = await queue_temp_players_for_matchmaking(
+async def test_game_launch_request_game_options(
+    lobby_server,
+    tmp_user,
+    fake_game_service,
+):
+    await queue_temp_players_for_matchmaking(
         lobby_server,
         tmp_user,
         num_players=6,
         queue_name="gameoptions"
     )
+    await fake_game_service.wait_for_launch_requests(1)
 
-    msgs = await asyncio.gather(*[
-        client_response(proto) for _, proto in protos
-    ])
-
-    for msg in msgs:
-        assert msg["game_options"] == {
-            "Share": "ShareUntilDeath",
-            "UnitCap": 500
-        }
+    # The game service only takes string values
+    assert fake_game_service.launch_requests[0]["game_options"] == {
+        "Share": "ShareUntilDeath",
+        "UnitCap": "500"
+    }
 
 
-@fast_forward(15)
-async def test_game_matchmaking_start(lobby_server, database, game_service):
-    host_id, host, guest_id, guest = await queue_players_for_matchmaking(lobby_server)
+@fast_forward(30)
+async def test_game_matchmaking_launch_success(
+    lobby_server,
+    database,
+    fake_game_service: FakeGameService,
+):
+    player1_id, proto1, player2_id, proto2 = await queue_players_for_matchmaking(
+        lobby_server
+    )
 
-    # The player that queued last will be the host
-    msg = await read_until_command(host, "game_launch")
+    msg = await read_until_command(proto1, "game_launch")
     game_id = msg["uid"]
-    await open_fa(host)
-    await read_until_command(host, "game_info")
-    await send_player_options(
-        host,
-        (host_id, "StartSpot", msg["map_position"]),
-        (host_id, "Army", msg["map_position"]),
-        (host_id, "Faction", msg["faction"]),
-        (host_id, "Color", msg["map_position"]),
-    )
-    await read_until_command(host, "game_info")
 
-    await read_until_command(guest, "game_launch")
-    await open_fa(guest)
-    await read_until_command(host, "game_info")
-    await read_until_command(guest, "game_info")
-    await send_player_options(
-        host,
-        (guest_id, "StartSpot", msg["map_position"]),
-        (guest_id, "Army", msg["map_position"]),
-        (guest_id, "Faction", msg["faction"]),
-        (guest_id, "Color", msg["map_position"]),
-    )
-    await asyncio.sleep(0.5)
+    assert await wait_for_matchmaker_game(database, game_id) == "ladder1v1"
+    # The launch consumed the locks
+    assert not fake_game_service.is_locked(player1_id)
+    assert not fake_game_service.is_locked(player2_id)
 
-    await host.send_message({
-        "command": "GameState",
-        "target": "game",
-        "args": ["Launching"]
+    # The game service refuses to lock players while they are in the game
+    await proto1.send_message({
+        "command": "game_matchmaking",
+        "state": "start",
+        "queue_name": "ladder1v1",
     })
+    msg = await read_queue_notice(proto1)
+    assert msg == {
+        "command": "notice",
+        "style": "info",
+        "text": (
+            "Unable to join the ladder1v1 queue: ladder1 can't be matched "
+            "while in another game."
+        ),
+    }
+    await read_until_command(
+        proto1, "search_info", state="stop", queue_name="ladder1v1", timeout=10
+    )
 
-    # Wait for db to be updated
-    await game_service[game_id].wait_launched(None)
-
-    async with database.acquire() as conn:
-        result = await conn.execute(select(
-            game_player_stats.c.faction,
-            game_player_stats.c.color,
-            game_player_stats.c.team,
-            game_player_stats.c.place,
-        ).where(game_player_stats.c.gameId == game_id))
-        rows = result.fetchall()
-        assert len(rows) == 2
-        for row in rows:
-            assert row.faction == 1
-            assert row.color in (1, 2)
-            assert row.team is not None
-            assert row.place is not None
-
-        result = await conn.execute(select(
-            matchmaker_queue.c.technical_name,
-        ).select_from(
-            matchmaker_queue_game.outerjoin(matchmaker_queue)
-        ).where(matchmaker_queue_game.c.game_stats_id == game_id))
-        row = result.fetchone()
-        assert row.technical_name == "ladder1v1"
+    # Once the game is over they can search again
+    fake_game_service.end_game(game_id)
+    await start_search(proto1)
+    await start_search(proto2)
+    await read_until_command(proto1, "match_found", timeout=30)
 
 
 @fast_forward(15)
-async def test_game_matchmaking_start_while_matched(lobby_server):
+async def test_game_matchmaking_start_while_matched(
+    lobby_server,
+    fake_game_service: FakeGameService,
+):
+    # Keep the players waiting for the launch
+    fake_game_service.launch_outcome = LaunchOutcome.NO_RESULT
     _, proto1, _, _ = await queue_players_for_matchmaking(lobby_server)
 
     # Trying to queue again after match was found should generate an error
@@ -181,112 +201,64 @@ async def test_game_matchmaking_start_while_matched(lobby_server):
     assert msg["text"].startswith("Can't join a queue while ladder1 is in")
 
 
-@fast_forward(120)
-async def test_game_matchmaking_timeout(lobby_server, game_service):
+@fast_forward(60)
+async def test_game_matchmaking_launch_failure(
+    lobby_server,
+    fake_game_service: FakeGameService,
+):
+    fake_game_service.launch_outcome = LaunchOutcome.FAILURE
+    fake_game_service.failed_player_ids = {
+        await fake_game_service.player_id("ladder1")
+    }
     _, proto1, _, proto2 = await queue_players_for_matchmaking(lobby_server)
 
-    msg1, msg2 = await asyncio.gather(
-        idle_response(proto1, timeout=120),
-        idle_response(proto2, timeout=120)
-    )
-    # LEGACY BEHAVIOUR: The host does not respond with the appropriate GameState
-    # so the match is cancelled. However, the client does not know how to
-    # handle `match_cancelled` messages so we still send `game_launch` to
-    # prevent the client from showing that it is searching when it really isn't.
-    await read_until_command(proto2, "match_cancelled", timeout=120)
-    await read_until_command(proto1, "match_cancelled", timeout=120)
+    msg1 = await read_until_command(proto1, "game_launch")
+    await read_until_command(proto2, "game_launch")
 
-    assert msg1["uid"] == msg2["uid"]
-    assert msg1["mod"] == "ladder1v1"
-    assert msg2["mod"] == "ladder1v1"
+    # Both players are told the match is off
+    for proto in (proto1, proto2):
+        msg = await read_until_command(proto, "match_cancelled", timeout=10)
+        assert msg == {"command": "match_cancelled", "game_id": msg1["uid"]}
 
-    # Ensure that the game is cleaned up
-    await read_until_command(
-        proto1,
-        "game_info",
-        state="closed",
-        timeout=15
-    )
-    assert game_service._games == {}
-
-    # Player's state is reset once they leave the game
-    await proto1.send_message({
-        "command": "GameState",
-        "target": "game",
-        "args": ["Ended"]
-    })
-    await proto1.send_message({
-        "command": "game_matchmaking",
-        "state": "start",
-        "faction": "uef"
-    })
-    await read_until_command(proto1, "search_info", state="start", timeout=5)
-
-    # And not before they've left the game
-    await proto2.send_message({
-        "command": "game_matchmaking",
-        "state": "start",
-        "faction": "uef"
-    })
-    with pytest.raises(asyncio.TimeoutError):
-        await read_until_command(proto2, "search_info", state="start", timeout=5)
+    # And can search again straight away
+    fake_game_service.launch_outcome = LaunchOutcome.SUCCESS
+    await start_search(proto1)
+    await start_search(proto2)
+    await read_until_command(proto1, "match_found", timeout=30)
+    await read_until_command(proto2, "match_found", timeout=30)
 
 
-@fast_forward(120)
-async def test_game_matchmaking_timeout_guest(lobby_server, game_service):
+@fast_forward(60)
+async def test_game_matchmaking_launch_rejected(
+    lobby_server,
+    fake_game_service: FakeGameService,
+):
+    fake_game_service.launch_outcome = LaunchOutcome.REJECT
     _, proto1, _, proto2 = await queue_players_for_matchmaking(lobby_server)
 
-    msg1, msg2 = await asyncio.gather(
-        client_response(proto1),
-        client_response(proto2)
-    )
-    # GameState Launching is never sent
-    await read_until_command(proto2, "match_cancelled", timeout=120)
-    await read_until_command(proto1, "match_cancelled", timeout=120)
+    for proto in (proto1, proto2):
+        msg = await read_until_command(proto, "match_cancelled", timeout=10)
+        assert msg == {"command": "match_cancelled", "game_id": None}
 
-    assert msg1["uid"] == msg2["uid"]
-    assert msg1["mod"] == "ladder1v1"
-    assert msg2["mod"] == "ladder1v1"
-
-    # Ensure that the game is cleaned up
-    await read_until_command(
-        proto1,
-        "game_info",
-        state="closed",
-        timeout=5
-    )
-    assert game_service._games == {}
-
-    # Player's state is reset once they leave the game
-    await proto1.send_message({
-        "command": "GameState",
-        "target": "game",
-        "args": ["Ended"]
-    })
-    await proto1.send_message({
-        "command": "game_matchmaking",
-        "state": "start",
-        "faction": "uef"
-    })
-    await read_until_command(proto1, "search_info", state="start", timeout=5)
-
-    # And not before they've left the game
-    await proto2.send_message({
-        "command": "game_matchmaking",
-        "state": "start",
-        "faction": "uef"
-    })
     with pytest.raises(asyncio.TimeoutError):
-        await read_until_command(proto2, "search_info", state="start", timeout=5)
+        await read_until_command(proto1, "game_launch", timeout=3)
+
+    # The players aren't punished and can search again
+    fake_game_service.launch_outcome = LaunchOutcome.SUCCESS
+    await start_search(proto1)
+    await start_search(proto2)
+    await read_until_command(proto1, "match_found", timeout=30)
 
 
 @fast_forward(15)
-async def test_game_matchmaking_cancel(lobby_server):
-    _, proto = await queue_player_for_matchmaking(
+async def test_game_matchmaking_cancel(lobby_server, fake_game_service):
+    player_id, proto = await queue_player_for_matchmaking(
         ("ladder1", "ladder1"),
         lobby_server,
         queue_name="ladder1v1"
     )
+    # The player is locked while they search
+    await fake_game_service.wait_for_lock_state(player_id, locked=True)
 
     await proto.send_message({
         "command": "game_matchmaking",
@@ -301,6 +273,8 @@ async def test_game_matchmaking_cancel(lobby_server):
         "queue_name": "ladder1v1",
         "state": "stop",
     }
+    # And release the lock
+    await fake_game_service.wait_for_lock_state(player_id, locked=False)
 
     # Extra message even though the player is not in a queue
     await proto.send_message({
@@ -312,111 +286,149 @@ async def test_game_matchmaking_cancel(lobby_server):
         await read_until_command(proto, "search_info", timeout=5)
 
 
-@fast_forward(50)
-async def test_game_matchmaking_disconnect(lobby_server):
-    _, proto1, _, proto2 = await queue_players_for_matchmaking(lobby_server)
-    # One player disconnects before the game has launched
-    await proto1.close()
-
-    msg = await read_until_command(proto2, "match_cancelled", timeout=120)
-
-    assert msg == {"command": "match_cancelled", "game_id": 41956}
-
-
-@pytest.mark.flaky
-@fast_forward(130)
-async def test_game_matchmaking_close_fa_and_requeue(lobby_server):
-    _, proto1, _, proto2 = await queue_players_for_matchmaking(lobby_server)
-
-    _, _ = await asyncio.gather(
-        client_response(proto1),
-        client_response(proto2)
+@fast_forward(30)
+async def test_game_matchmaking_keeps_lock_while_in_other_queue(
+    lobby_server,
+    fake_game_service,
+):
+    player_id, proto = await queue_player_for_matchmaking(
+        ("ladder1", "ladder1"),
+        lobby_server,
+        queue_name="ladder1v1"
     )
-    # Players can't connect to eachother, so one of them abandons the game and
-    # joins the queue again
-    await proto1.send_message({
-        "command": "GameState",
-        "target": "game",
-        "args": ["Ended"]
+    await start_search(proto, "tmm2v2")
+
+    await proto.send_message({
+        "command": "game_matchmaking",
+        "queue_name": "tmm2v2",
+        "state": "stop",
     })
-    await proto1.send_message({
+    await read_until_command(proto, "search_info", state="stop", queue_name="tmm2v2")
+    await asyncio.sleep(1)
+
+    assert fake_game_service.is_locked(player_id)
+    assert not [
+        request for request in fake_game_service.lock_requests
+        if request["action"]["@type"] == "release"
+    ]
+
+
+@fast_forward(120)
+async def test_game_matchmaking_renews_lock(
+    lobby_server,
+    fake_game_service,
+):
+    player_id, _ = await queue_player_for_matchmaking(
+        ("ladder1", "ladder1"),
+        lobby_server,
+        queue_name="ladder1v1"
+    )
+    await fake_game_service.wait_for_lock_state(player_id, locked=True)
+
+    # Without renewals the lock would expire after MATCHMAKER_LOCK_EXPIRY
+    await asyncio.sleep(config.MATCHMAKER_LOCK_EXPIRY * 1.5)
+
+    assert fake_game_service.is_locked(player_id)
+    assert len([
+        request for request in fake_game_service.lock_requests
+        if request["player_id"] == player_id
+    ]) > 2
+
+
+@fast_forward(50)
+async def test_game_matchmaking_disconnect_releases_lock(
+    lobby_server,
+    fake_game_service,
+):
+    player_id, proto = await queue_player_for_matchmaking(
+        ("ladder1", "ladder1"),
+        lobby_server,
+        queue_name="ladder1v1"
+    )
+    await fake_game_service.wait_for_lock_state(player_id, locked=True)
+
+    await proto.close()
+
+    await fake_game_service.wait_for_lock_state(player_id, locked=False)
+
+
+@fast_forward(15)
+async def test_game_matchmaking_while_in_other_game(
+    lobby_server,
+    fake_game_service,
+):
+    player_id, _, proto = await connect_and_sign_in(
+        ("ladder1", "ladder1"),
+        lobby_server
+    )
+    await read_until_command(proto, "game_info")
+    # The player is in a game the game service runs
+    fake_game_service.put_in_game(player_id)
+
+    await proto.send_message({
         "command": "game_matchmaking",
         "state": "start",
-        "queue": "ladder1v1"
+        "queue_name": "ladder1v1",
     })
-    await read_until_command(proto1, "search_info", state="start", timeout=5)
 
-    # The other player waits for the game to time out and then queues again
-    await read_until_command(proto2, "match_cancelled", timeout=120)
-    await proto2.send_message({
-        "command": "GameState",
-        "target": "game",
-        "args": ["Ended"]
-    })
-    await proto2.send_message({
+    msg = await read_queue_notice(proto)
+    assert msg["text"] == (
+        "Unable to join the ladder1v1 queue: ladder1 can't be matched while "
+        "in another game."
+    )
+    await read_until_command(
+        proto, "search_info", state="stop", queue_name="ladder1v1", timeout=10
+    )
+    assert not fake_game_service.is_locked(player_id)
+
+
+@fast_forward(60)
+async def test_game_matchmaking_game_service_unavailable(
+    lobby_server,
+    fake_game_service,
+    monkeypatch,
+):
+    monkeypatch.setattr(config, "GAME_SERVICE_REQUEST_TIMEOUT", 5)
+    fake_game_service.responsive = False
+    _, _, proto = await connect_and_sign_in(
+        ("ladder1", "ladder1"),
+        lobby_server
+    )
+    await read_until_command(proto, "game_info")
+
+    await proto.send_message({
         "command": "game_matchmaking",
         "state": "start",
-        "queue": "ladder1v1"
+        "queue_name": "ladder1v1",
     })
 
-    await read_until_command(proto1, "match_found", timeout=5)
+    msg = await read_queue_notice(proto, timeout=30)
+    assert msg["text"] == (
+        "Unable to join the ladder1v1 queue right now. Please try again later."
+    )
+    await read_until_command(
+        proto, "search_info", state="stop", queue_name="ladder1v1", timeout=10
+    )
 
 
 @pytest.mark.flaky
-@fast_forward(200)
-async def test_anti_map_repetition(lobby_server):
+@fast_forward(60)
+async def test_anti_map_repetition(lobby_server, database, fake_game_service):
     played_maps: deque[str] = deque(maxlen=config.LADDER_ANTI_REPETITION_LIMIT)
 
     # Play a bunch of games and make sure we never get the same map in our
-    # recent history. Games end in a draw so that players keep matching.
+    # recent history.
     for _ in range(20):
-        ret = await queue_players_for_matchmaking(lobby_server)
-        player1_id, proto1, player2_id, proto2 = ret
-        msg1, msg2 = await asyncio.gather(
-            client_response(proto1),
-            client_response(proto2)
-        )
-        mapname = msg1["mapname"]
-        game_id = msg1["uid"]
+        _, proto1, _, proto2 = await queue_players_for_matchmaking(lobby_server)
+        msg = await read_until_command(proto1, "game_launch")
+        mapname = msg["mapname"]
+        game_id = msg["uid"]
         assert mapname not in played_maps
         played_maps.append(mapname)
 
-        for player_id, msg in ((player1_id, msg1), (player2_id, msg2)):
-            await send_player_options(
-                proto1,
-                (player_id, "StartSpot", msg["map_position"]),
-                (player_id, "Army", msg["map_position"]),
-                (player_id, "Faction", msg["faction"]),
-                (player_id, "Color", msg["map_position"]),
-            )
-
-        for proto in (proto1, proto2):
-            await proto.send_message({
-                "command": "GameState",
-                "target": "game",
-                "args": ["Launching"]
-            })
-
-        for proto in (proto1, proto2):
-            await read_until_launched(proto, game_id)
-
-        for proto in (proto1, proto2):
-            for result in (
-                [1, "draw 0"],
-                [2, "draw 0"],
-            ):
-                await proto.send_message({
-                    "command": "GameResult",
-                    "target": "game",
-                    "args": result
-                })
-
-        for proto in (proto1, proto2):
-            await proto.send_message({
-                "command": "GameEnded",
-                "target": "game",
-                "args": []
-            })
+        # The history only counts recorded matchmaker games
+        await wait_for_matchmaker_game(database, game_id)
+        fake_game_service.end_game(game_id)
 
         await asyncio.gather(
             proto1.close(),

@@ -119,7 +119,7 @@ async def main():
     except Exception as e:
         raise RuntimeError(
             f"Error starting RabbitMQ listener on exchanges "
-            f"{config.INBOUND_EXCHANGE_NAME}, {config.SESSION_EXCHANGE_NAME}"
+            f"{config.CLIENT_EXCHANGE_NAME}, {config.MQ_EXCHANGE_NAME}"
         ) from e
 
     server.metrics.info.info({

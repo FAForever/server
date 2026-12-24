@@ -26,6 +26,7 @@ import server.metrics as metrics
 from server import (
     BroadcastService,
     GameService,
+    GameServiceClient,
     LadderService,
     OAuthService,
     PartyService,
@@ -42,10 +43,30 @@ from server.protocol.protocol import json_encoder
 from server.servercontext import ServerContext
 from tests.utils import exhaust_callbacks
 
+from .fake_game_service import FakeGameService
+
 
 @pytest.fixture
 def mock_games():
     return mock.create_autospec(GameService)
+
+
+@pytest.fixture
+async def fake_game_service(database, game_service):
+    # Share the lobby's game id counter so the ids of service launched games
+    # and lobby hosted games never collide
+    service = FakeGameService(database, game_service.create_uid)
+    await service.start()
+    yield service
+    await service.stop()
+
+
+@pytest.fixture
+async def game_service_client(message_queue_service, fake_game_service):
+    client = GameServiceClient(message_queue_service)
+    await client.initialize()
+    yield client
+    await client.shutdown()
 
 
 @pytest.fixture
@@ -55,6 +76,7 @@ async def ladder_service(
         game_service,
         violation_service,
         veto_service,
+        game_service_client,
 ):
     mocker.patch("server.matchmaker.pop_timer.config.QUEUE_POP_TIME_MAX", 1)
     ladder_service = LadderService(
@@ -62,6 +84,7 @@ async def ladder_service(
         game_service,
         violation_service,
         veto_service,
+        game_service_client,
     )
     await ladder_service.initialize()
     yield ladder_service
@@ -164,6 +187,7 @@ async def lobby_server_factory(
         veto_service,
         policy_server,
         jwks_server,
+        game_service_client,
 ):
     all_contexts = []
 
@@ -184,6 +208,7 @@ async def lobby_server_factory(
                 "oauth_service": oauth_service,
                 "violation_service": violation_service,
                 "veto_service": veto_service,
+                "game_service_client": game_service_client,
             })
         # Set up the back reference
         broadcast_service.server = instance
@@ -495,8 +520,8 @@ _session_counter = 0
 class ClientRabbitMQProtocol(Protocol):
     """
     Client-side protocol implementation over RabbitMQ for integration tests.
-    Sends client messages wrapped with session over INBOUND_EXCHANGE_NAME.
-    Receives server messages from OUTBOUND_EXCHANGE_NAME and unwraps them.
+    Sends client messages wrapped with session over CLIENT_EXCHANGE_NAME.
+    Receives server messages from CLIENT_EXCHANGE_NAME and unwraps them.
     """
 
     def __init__(
@@ -547,8 +572,8 @@ class ClientRabbitMQProtocol(Protocol):
 
         task = asyncio.create_task(
             self.server_context.publish(
-                exchange_name=config.INBOUND_EXCHANGE_NAME,
-                routing="lobby.legacy.client",
+                exchange_name=config.CLIENT_EXCHANGE_NAME,
+                routing="inbound.faf.legacy.#",
                 payload=self._wrap_message_with_session(message),
             )
         )
@@ -564,8 +589,8 @@ class ClientRabbitMQProtocol(Protocol):
 
         task = asyncio.create_task(
             self.server_context.publish_many(
-                exchange_name=config.INBOUND_EXCHANGE_NAME,
-                routing="lobby.legacy.client",
+                exchange_name=config.CLIENT_EXCHANGE_NAME,
+                routing="inbound.faf.legacy.#",
                 payloads=[self._wrap_message_with_session(message) for message in messages],
             )
         )
@@ -604,8 +629,8 @@ class ClientRabbitMQProtocol(Protocol):
         if self.server_context is not None and self.player_id is not None:
             with contextlib.suppress(Exception):
                 await self.server_context.publish(
-                    exchange_name=config.SESSION_EXCHANGE_NAME,
-                    routing="",
+                    exchange_name=config.MQ_EXCHANGE_NAME,
+                    routing="player.session.update",
                     payload={
                         "player_id": self.player_id,
                         "session_id": self.session,
@@ -666,8 +691,8 @@ async def _connect_and_sign_in(
                 await queue.put(payload.get("message"))
 
     res = await server_context.declare_queue_and_consume(
-        exchange_name=config.OUTBOUND_EXCHANGE_NAME,
-        routing_keys=["#"],
+        exchange_name=config.CLIENT_EXCHANGE_NAME,
+        routing_keys=["outbound.#"],
         callback=_on_outbound_message,
         exclusive=True,
         auto_delete=True,
@@ -676,8 +701,8 @@ async def _connect_and_sign_in(
         proto.consumer_queue, proto.consumer_tag = res
 
     await server_context.publish(
-        exchange_name=config.SESSION_EXCHANGE_NAME,
-        routing="",
+        exchange_name=config.MQ_EXCHANGE_NAME,
+        routing="player.session.update",
         payload={
             "player_id": player_id,
             "session_id": session_id,

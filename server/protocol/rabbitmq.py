@@ -41,7 +41,7 @@ class RabbitMQProtocol(Protocol):
         """
         self.queue = queue
         self.server_context = server_context
-        self.exchange_name = config.OUTBOUND_EXCHANGE_NAME
+        self.exchange_name = config.CLIENT_EXCHANGE_NAME
         self.session = session
 
         self._pending: set[asyncio.Task] = set()
@@ -82,8 +82,8 @@ class RabbitMQProtocol(Protocol):
 
         task = asyncio.create_task(
             self.server_context.publish(
-                exchange_name=config.OUTBOUND_EXCHANGE_NAME,
-                routing="",
+                exchange_name=config.CLIENT_EXCHANGE_NAME,
+                routing="outbound",
                 payload=self._wrap_message_with_session(message),
                 delivery_mode=DeliveryMode.NOT_PERSISTENT,
             )
@@ -103,8 +103,8 @@ class RabbitMQProtocol(Protocol):
 
         task = asyncio.create_task(
             self.server_context.publish_many(
-                exchange_name=config.OUTBOUND_EXCHANGE_NAME,
-                routing="",
+                exchange_name=config.CLIENT_EXCHANGE_NAME,
+                routing="outbound",
                 payloads=[self._wrap_message_with_session(message) for message in messages],
                 delivery_mode=DeliveryMode.NOT_PERSISTENT,
             )

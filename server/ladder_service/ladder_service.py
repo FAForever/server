@@ -2,17 +2,19 @@
 Manages interactions between players and matchmakers
 """
 import asyncio
+import contextlib
 import json
 import logging
 import random
 import statistics
+import weakref
 from collections import defaultdict
 from typing import (
     TYPE_CHECKING,
     Any,
-    Callable,
     ClassVar,
     Coroutine,
+    NamedTuple,
     Optional,
     cast
 )
@@ -41,8 +43,13 @@ from server.db.models import (
 from server.decorators import with_logger
 from server.exceptions import DisabledError
 from server.game_service import GameService
-from server.games import InitMode, LadderGame
-from server.games.ladder_game import GameClosedError
+from server.game_service_client import (
+    GameLaunchFailure,
+    GameLaunchRejectedError,
+    GameServiceClient,
+    GameServiceError,
+    PlayerLaunchParameters
+)
 from server.ladder_service.game_name import game_name
 from server.ladder_service.veto_system import VetoService
 from server.ladder_service.violation_service import ViolationService
@@ -55,12 +62,8 @@ from server.matchmaker import (
 )
 from server.metrics import MatchLaunch
 from server.players import Player, PlayerState
-from server.types import (
-    GameLaunchOptions,
-    Map,
-    MapPoolMap,
-    NeroxisGeneratedMap
-)
+from server.timing import LazyIntervalTimer
+from server.types import Map, MapPoolMap, NeroxisGeneratedMap
 
 if TYPE_CHECKING:
     from server.lobbyconnection import LobbyConnection
@@ -81,6 +84,7 @@ class LadderService(Service):
         game_service: GameService,
         violation_service: ViolationService,
         veto_service: VetoService,
+        game_service_client: GameServiceClient,
     ):
         self._db = database
         self._informed_players: set[Player] = set()
@@ -88,13 +92,30 @@ class LadderService(Service):
         self.queues: dict[str, MatchmakerQueue] = {}
         self.violation_service = violation_service
         self.veto_service = veto_service
+        self.game_service_client = game_service_client
 
         self._searches: dict[Player, dict[str, Search]] = defaultdict(dict)
         self._allow_new_searches = True
+        # Serializes the game service lock and launch requests of each player,
+        # so that a release or renewal can't overtake an acquire or a launch.
+        self._player_request_locks: weakref.WeakValueDictionary[int, asyncio.Lock] = (
+            weakref.WeakValueDictionary()
+        )
+        self._lock_renewal_timer: Optional[LazyIntervalTimer] = None
 
     async def initialize(self) -> None:
         await self.update_data()
         self._update_cron = aiocron.crontab("*/10 * * * *", func=self.update_data)
+        self._lock_renewal_timer = LazyIntervalTimer(
+            lambda: float(config.MATCHMAKER_LOCK_RENEWAL_INTERVAL),
+            self._renew_player_locks,
+            start=True,
+        )
+
+    async def shutdown(self) -> None:
+        if self._lock_renewal_timer is not None:
+            self._lock_renewal_timer.stop()
+            self._lock_renewal_timer = None
 
     async def update_data(self) -> None:
         async with self._db.acquire() as conn:
@@ -109,7 +130,9 @@ class LadderService(Service):
                     name=name,
                     queue_id=info["id"],
                     featured_mod=info["mod"],
+                    featured_mod_id=info["mod_id"],
                     rating_type=info["rating_type"],
+                    leaderboard_id=info["leaderboard_id"],
                     team_size=info["team_size"],
                     params=info.get("params")
                 )
@@ -118,7 +141,9 @@ class LadderService(Service):
             else:
                 queue = self.queues[name]
                 queue.featured_mod = info["mod"]
+                queue.featured_mod_id = info["mod_id"]
                 queue.rating_type = info["rating_type"]
+                queue.leaderboard_id = info["leaderboard_id"]
                 queue.team_size = info["team_size"]
                 queue.rating_peak = await self.fetch_rating_peak(info["rating_type"])
             queue.map_pools.clear()
@@ -225,7 +250,9 @@ class LadderService(Service):
                 matchmaker_queue_map_pool.c.veto_tokens_per_player,
                 matchmaker_queue_map_pool.c.max_tokens_per_map,
                 matchmaker_queue_map_pool.c.minimum_maps_after_veto,
+                game_featuredMods.c.id.label("mod_id"),
                 game_featuredMods.c.gamemod,
+                leaderboard.c.id.label("leaderboard_id"),
                 leaderboard.c.technical_name.label("rating_type")
             )
             .select_from(
@@ -249,7 +276,9 @@ class LadderService(Service):
             try:
                 info["id"] = row.id
                 info["mod"] = row.gamemod
+                info["mod_id"] = row.mod_id
                 info["rating_type"] = row.rating_type
+                info["leaderboard_id"] = row.leaderboard_id
                 info["team_size"] = row.team_size
                 info["params"] = json.loads(row.params) if row.params else None
                 info["map_pools"].append((
@@ -394,7 +423,157 @@ class LadderService(Service):
 
         self._logger.info("%s started searching for %s", search, queue_name)
 
-        asyncio.create_task(queue.search(search))
+        asyncio.create_task(self._lock_and_search(search, queue))
+
+    async def _lock_and_search(
+        self,
+        search: Search,
+        queue: MatchmakerQueue
+    ) -> None:
+        """
+        Lock the searching players in the game service, so they can't join
+        another game while they wait for a match, then enter the search into
+        the queue.
+        """
+        results = await asyncio.gather(*(
+            self._acquire_player_lock(player, search)
+            for player in search.players
+        ))
+        if search.is_cancelled:
+            # Whoever cancelled the search released the locks
+            return
+
+        if not all(results):
+            rejected_players = [
+                player
+                for player, accepted in zip(search.players, results)
+                if accepted is False
+            ]
+            self._logger.info(
+                "%s could not search for %s: unable to lock %s",
+                search,
+                queue.name,
+                [
+                    player
+                    for player, accepted in zip(search.players, results)
+                    if not accepted
+                ]
+            )
+            if rejected_players:
+                names = ", ".join(player.login for player in rejected_players)
+                text = (
+                    f"Unable to join the {queue.name} queue: {names} "
+                    "can't be matched while in another game."
+                )
+            else:
+                text = (
+                    f"Unable to join the {queue.name} queue right now. "
+                    "Please try again later."
+                )
+            for player in search.players:
+                player.write_message({
+                    "command": "notice",
+                    "style": "info",
+                    "text": text
+                })
+            initiator = search.players[0]
+            if self._searches[initiator].get(queue.name) is search:
+                self._cancel_search(initiator, queue.name)
+            return
+
+        await queue.search(search)
+
+    async def _acquire_player_lock(
+        self,
+        player: Player,
+        search: Search
+    ) -> Optional[bool]:
+        """
+        # Returns
+        Whether the game service locked the player, or None if it couldn't be
+        asked.
+        """
+        async with self._player_request_lock(player):
+            if search.is_cancelled:
+                return None
+            try:
+                return await self.game_service_client.acquire_player_lock(
+                    player.id,
+                    config.MATCHMAKER_GAME_TYPE,
+                    int(config.MATCHMAKER_LOCK_EXPIRY)
+                )
+            except GameServiceError:
+                self._logger.warning(
+                    "Unable to lock %s for matchmaking", player, exc_info=True
+                )
+                return None
+
+    def _schedule_player_lock_release(self, player: Player) -> None:
+        asyncio.create_task(self._release_player_lock(player))
+
+    async def _release_player_lock(self, player: Player) -> None:
+        async with self._player_request_lock(player):
+            # The player may have started searching again, or been matched, by
+            # the time it is their turn
+            if (
+                self._searches.get(player)
+                or player.state is PlayerState.STARTING_AUTOMATCH
+            ):
+                return
+            try:
+                await self.game_service_client.release_player_lock(
+                    player.id,
+                    config.MATCHMAKER_GAME_TYPE
+                )
+            except GameServiceError:
+                self._logger.warning(
+                    "Unable to release matchmaking lock of %s, it will expire",
+                    player,
+                    exc_info=True
+                )
+
+    async def _renew_player_locks(self) -> None:
+        searching_players = [
+            player for player, searches in self._searches.items() if searches
+        ]
+        await asyncio.gather(*(
+            self._renew_player_lock(player) for player in searching_players
+        ))
+
+    async def _renew_player_lock(self, player: Player) -> None:
+        async with self._player_request_lock(player):
+            if not self._searches.get(player):
+                return
+            try:
+                accepted = await self.game_service_client.acquire_player_lock(
+                    player.id,
+                    config.MATCHMAKER_GAME_TYPE,
+                    int(config.MATCHMAKER_LOCK_EXPIRY)
+                )
+            except GameServiceError:
+                # The lock outlives a few missed renewals, so keep searching
+                self._logger.warning(
+                    "Unable to renew matchmaking lock of %s",
+                    player,
+                    exc_info=True
+                )
+                return
+
+        if not accepted and self._searches.get(player):
+            # The lock expired and the player joined another game meanwhile
+            self._logger.info(
+                "Game service refused to renew matchmaking lock of %s, "
+                "cancelling their searches",
+                player
+            )
+            self.cancel_search(player)
+
+    def _player_request_lock(self, player: Player) -> asyncio.Lock:
+        lock = self._player_request_locks.get(player.id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._player_request_locks[player.id] = lock
+        return lock
 
     def cancel_search(
         self,
@@ -430,11 +609,10 @@ class LadderService(Service):
                 "queue_name": queue_name,
                 "state": "stop"
             })
-            if (
-                not self._searches[player]
-                and player.state == PlayerState.SEARCHING_LADDER
-            ):
-                player.state = PlayerState.IDLE
+            if not self._searches[player]:
+                if player.state == PlayerState.SEARCHING_LADDER:
+                    player.state = PlayerState.IDLE
+                self._schedule_player_lock_release(player)
         self._logger.info(
             "%s stopped searching for %s", cancelled_search, queue_name
         )
@@ -539,11 +717,11 @@ class LadderService(Service):
             [p.login for p in team1],
             [p.login for p in team2]
         )
-        game = None
+        all_players = team1 + team2
+        game_id: Optional[int] = None
+        launched = False
         try:
             host = team1[0]
-            all_players = team1 + team2
-            all_guests = all_players[1:]
 
             played_map_ids = await self.get_game_history(
                 all_players,
@@ -581,19 +759,7 @@ class LadderService(Service):
 
             self._logger.debug("game_map: %s", game_map)
 
-            game = self.game_service.create_game(
-                game_class=LadderGame,
-                game_mode=queue.featured_mod,
-                host=host,
-                name="Matchmaker Game",
-                map=game_map,
-                matchmaker_queue_id=queue.id,
-                rating_type=queue.rating_type,
-                max_players=len(all_players),
-            )
-            game.init_mode = InitMode.AUTO_LOBBY
-            game.set_name_unchecked(game_name(team1, team2))
-
+            title = game_name(team1, team2)
             team1 = sorted(team1, key=get_displayed_rating)
             team2 = sorted(team2, key=get_displayed_rating)
 
@@ -601,71 +767,67 @@ class LadderService(Service):
             zipped_teams = list(zip(team1, team2))
             random.shuffle(zipped_teams)
 
-            for i, player in enumerate(
-                player for pair in zipped_teams for player in pair
-            ):
-                # FA uses lua and lua arrays are 1-indexed
-                slot = i + 1
-                # 2 if even, 3 if odd
-                team = (i % 2) + 2
-                player.game = game
-
-                # Set player options without triggering the logic for
-                # determining that players have actually connected to the game.
-                game._player_options[player.id]["Faction"] = player.faction.value
-                game._player_options[player.id]["Team"] = team
-                game._player_options[player.id]["StartSpot"] = slot
-                game._player_options[player.id]["Army"] = slot
-                game._player_options[player.id]["Color"] = slot
-
-            game_options = queue.get_game_options()
-            if game_options:
-                game.game_options.update(game_options)
-
-            self._logger.debug("Starting ladder game: %s", game)
-
-            def make_game_options(player: Player) -> GameLaunchOptions:
-                return GameLaunchOptions(
-                    mapname=game_map.folder_name,
-                    expected_players=len(all_players),
-                    game_options=game_options,
-                    team=game.get_player_option(player.id, "Team"),
-                    faction=game.get_player_option(player.id, "Faction"),
-                    map_position=game.get_player_option(player.id, "StartSpot"),
-                    map_pool_map_version_id=game_map.map_pool_map_version_id
+            player_slots = [
+                # FA uses lua and lua arrays are 1-indexed.
+                # Team is 2 if even, 3 if odd
+                PlayerSlot(player, map_position=i + 1, team=(i % 2) + 2)
+                for i, player in enumerate(
+                    player for pair in zipped_teams for player in pair
                 )
+            ]
 
-            await self.launch_match(game, host, all_guests, make_game_options)
-            self._logger.debug("Ladder game launched successfully %s", game)
+            game_id = await self.launch_match(
+                queue,
+                title,
+                game_map.folder_name,
+                host,
+                player_slots
+            )
+            await self.wait_until_launched(
+                game_id,
+                [slot.player for slot in player_slots]
+            )
+            launched = True
+            self._logger.debug("Ladder game %s launched successfully", game_id)
             metrics.matches.labels(queue.name, MatchLaunch.SUCCESSFUL).inc()
         except Exception as e:
-            abandoning_players = []
-            if isinstance(e, NotConnectedError):
+            abandoning_players: list[Player] = []
+            if isinstance(e, GameLaunchFailedError):
                 self._logger.info(
-                    "Ladder game failed to start! %s setup timed out",
-                    game
+                    "Ladder game %s failed to start! Players %s did not "
+                    "connect or closed their game",
+                    e.game_id,
+                    e.players
+                )
+                game_id = e.game_id
+                metrics.matches.labels(queue.name, MatchLaunch.TIMED_OUT).inc()
+                abandoning_players = e.players
+            elif isinstance(e, NotConnectedError):
+                self._logger.info(
+                    "Ladder game failed to start! Players %s are not connected",
+                    e.players
                 )
                 metrics.matches.labels(queue.name, MatchLaunch.TIMED_OUT).inc()
                 abandoning_players = e.players
-            elif isinstance(e, GameClosedError):
-                self._logger.info(
-                    "Ladder game %s failed to start! "
-                    "Player %s closed their game instance",
-                    game, e.player
+            elif isinstance(e, GameLaunchRejectedError):
+                self._logger.warning(
+                    "Ladder game failed to start! Game service rejected the "
+                    "launch for %s",
+                    all_players
                 )
-                metrics.matches.labels(queue.name, MatchLaunch.ABORTED_BY_PLAYER).inc()
-                abandoning_players = [e.player]
+                metrics.matches.labels(queue.name, MatchLaunch.ERRORED).inc()
+            elif isinstance(e, (GameServiceError, asyncio.TimeoutError)):
+                self._logger.warning(
+                    "Ladder game %s failed to start! No answer from the game "
+                    "service",
+                    game_id,
+                    exc_info=True
+                )
+                metrics.matches.labels(queue.name, MatchLaunch.ERRORED).inc()
             else:
-                # All timeout errors should be transformed by the match starter.
-                assert not isinstance(e, asyncio.TimeoutError)
-
-                self._logger.exception("Ladder game failed to start %s", game)
+                self._logger.exception("Ladder game %s failed to start", game_id)
                 metrics.matches.labels(queue.name, MatchLaunch.ERRORED).inc()
 
-            if game:
-                await game.on_game_finish()
-
-            game_id = game.id if game else None
             msg = {"command": "match_cancelled", "game_id": game_id}
             for player in all_players:
                 player.write_message(msg)
@@ -676,59 +838,136 @@ class LadderService(Service):
                     abandoning_players
                 )
                 self.violation_service.register_violations(abandoning_players)
+        finally:
+            # The game service tracks whether the players are in a game from
+            # here on, and refuses their matchmaker locks while they are.
+            for player in all_players:
+                if player.state is PlayerState.STARTING_AUTOMATCH:
+                    player.state = PlayerState.IDLE
+                if not launched:
+                    # The launch may not have been sent to consume the locks
+                    self._schedule_player_lock_release(player)
+
+        if launched and game_id is not None:
+            await self._record_matchmaker_game(queue, game_id)
 
     async def launch_match(
         self,
-        game: LadderGame,
+        queue: MatchmakerQueue,
+        title: str,
+        map_name: str,
         host: Player,
-        guests: list[Player],
-        make_game_options: Callable[[Player], GameLaunchOptions]
-    ):
-        # Launch the host
-        if host.lobby_connection is None:
-            raise NotConnectedError([host])
+        player_slots: list["PlayerSlot"]
+    ) -> int:
+        """
+        Ask the game service to launch the game. The launch consumes the
+        players' matchmaker locks, and the game service sends the players the
+        launch message.
 
-        host.lobby_connection.write_launch_game(
-            game,
-            is_host=True,
-            options=make_game_options(host)
-        )
+        # Returns
+        The id of the game the game service accepted.
 
-        try:
-            await game.wait_hosted(60)
-        except asyncio.TimeoutError:
-            raise NotConnectedError([host])
-        finally:
-            # TODO: Once the client supports `match_cancelled`, don't
-            # send `launch_game` to the client if the host timed out. Until
-            # then, failing to send `launch_game` will cause the client to
-            # think it is searching for ladder, even though the server has
-            # already removed it from the queue.
+        # Errors
+        - `NotConnectedError` if a player has no connection to launch from
+        - `GameLaunchRejectedError` if the game service rejected the launch
+        - `GameServiceError` if the game service didn't answer
+        """
+        players = [slot.player for slot in player_slots]
+        not_connected = []
+        launch_parameters = []
+        for slot in player_slots:
+            # The connection is a weak reference, so read it only once
+            connection = slot.player.lobby_connection
+            if connection is None:
+                not_connected.append(slot.player)
+                continue
 
-            # Launch the guests
-            not_connected_guests = [
-                player for player in guests
-                if player.lobby_connection is None
-            ]
-            if not_connected_guests:
-                raise NotConnectedError(not_connected_guests)
+            launch_parameters.append(PlayerLaunchParameters(
+                session_id=connection.session,
+                player_id=slot.player.id,
+                map_position=slot.map_position,
+                team=slot.team,
+                faction=slot.player.faction.name,
+            ))
 
-            for guest in guests:
-                assert guest.lobby_connection is not None
+        if not_connected:
+            raise NotConnectedError(not_connected)
 
-                guest.lobby_connection.write_launch_game(
-                    game,
-                    is_host=False,
-                    options=make_game_options(guest)
+        if queue.featured_mod_id is None or queue.leaderboard_id is None:
+            raise RuntimeError(
+                f"Queue {queue.name} has no featured mod or leaderboard id"
+            )
+        game_options = {
+            key: str(value)
+            for key, value in (queue.get_game_options() or {}).items()
+        }
+
+        # Wait for the players' pending lock requests, so that a renewal can't
+        # reach the game service after the launch consumed the lock.
+        async with contextlib.AsyncExitStack() as stack:
+            for player in sorted(players, key=lambda p: p.id):
+                await stack.enter_async_context(
+                    self._player_request_lock(player)
                 )
+            game_id = await self.game_service_client.request_game_launch(
+                game_title=title,
+                map_name=map_name,
+                game_type=config.MATCHMAKER_GAME_TYPE,
+                game_options=game_options,
+                leaderboard_id=queue.leaderboard_id,
+                featured_mod_id=queue.featured_mod_id,
+                host_id=host.id,
+                players=launch_parameters,
+            )
+
+        return game_id
+
+    async def wait_until_launched(
+        self,
+        game_id: int,
+        players: list[Player]
+    ) -> None:
+        """
+        Wait until the game service reports that all players joined the game.
+
+        # Errors
+        - `GameLaunchFailedError` if players didn't join the game in time
+        - `asyncio.TimeoutError` if the game service didn't report the result
+        """
+        result = await self.game_service_client.wait_for_launch_result(
+            game_id,
+            float(config.MATCHMAKER_LAUNCH_RESULT_TIMEOUT)
+        )
+        if isinstance(result, GameLaunchFailure):
+            raise GameLaunchFailedError(
+                game_id,
+                [
+                    player for player in players
+                    if player.id in result.failed_player_ids
+                ]
+            )
+
+    async def _record_matchmaker_game(
+        self,
+        queue: MatchmakerQueue,
+        game_id: int
+    ) -> None:
+        # The game service writes the game_stats row before it reports the
+        # launch, so the row this references exists.
         try:
-            await game.wait_launched(60 + 10 * len(guests))
-        except asyncio.TimeoutError:
-            connected_players = game.get_connected_players()
-            raise NotConnectedError([
-                player for player in guests
-                if player not in connected_players
-            ])
+            async with self._db.acquire() as conn:
+                await conn.execute(
+                    matchmaker_queue_game.insert().values(
+                        matchmaker_queue_id=queue.id,
+                        game_stats_id=game_id,
+                    )
+                )
+        except Exception:
+            self._logger.exception(
+                "Unable to record game %s as a %s game",
+                game_id,
+                queue.name
+            )
 
     async def get_game_history(
         self,
@@ -787,6 +1026,20 @@ class LadderService(Service):
                 self._cancel_search(player, queue_name)
 
 
+class PlayerSlot(NamedTuple):
+    player: Player
+    map_position: int
+    team: int
+
+
 class NotConnectedError(asyncio.TimeoutError):
     def __init__(self, players: list[Player]):
+        self.players = players
+
+
+class GameLaunchFailedError(Exception):
+    """The game service could not start the game because players failed"""
+
+    def __init__(self, game_id: int, players: list[Player]):
+        self.game_id = game_id
         self.players = players
