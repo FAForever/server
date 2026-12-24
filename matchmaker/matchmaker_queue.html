@@ -48,7 +48,7 @@ el.replaceWith(d);
 <dl>
 <dt id="server.matchmaker.matchmaker_queue.MatchmakerQueue"><code class="flex name class">
 <span>class <span class="ident">MatchmakerQueue</span></span>
-<span>(</span><span>game_service: GameService,<br>on_match_found: Callable[[<a title="server.matchmaker.search.Search" href="search.html#server.matchmaker.search.Search">Search</a>, <a title="server.matchmaker.search.Search" href="search.html#server.matchmaker.search.Search">Search</a>, ForwardRef('<a title="server.matchmaker.matchmaker_queue.MatchmakerQueue" href="#server.matchmaker.matchmaker_queue.MatchmakerQueue">MatchmakerQueue</a>')], Any],<br>name: str,<br>queue_id: int,<br>featured_mod: str,<br>rating_type: str,<br>team_size: int = 1,<br>params: dict[str, typing.Any] | None = None,<br>map_pools: Iterable[<a title="server.matchmaker.map_pool.MatchmakerQueueMapPool" href="map_pool.html#server.matchmaker.map_pool.MatchmakerQueueMapPool">MatchmakerQueueMapPool</a>] = ())</span>
+<span>(</span><span>game_service: GameService,<br>on_match_found: Callable[[<a title="server.matchmaker.search.Search" href="search.html#server.matchmaker.search.Search">Search</a>, <a title="server.matchmaker.search.Search" href="search.html#server.matchmaker.search.Search">Search</a>, ForwardRef('<a title="server.matchmaker.matchmaker_queue.MatchmakerQueue" href="#server.matchmaker.matchmaker_queue.MatchmakerQueue">MatchmakerQueue</a>')], Any],<br>name: str,<br>queue_id: int,<br>featured_mod: str,<br>rating_type: str,<br>team_size: int = 1,<br>params: dict[str, typing.Any] | None = None,<br>map_pools: Iterable[<a title="server.matchmaker.map_pool.MatchmakerQueueMapPool" href="map_pool.html#server.matchmaker.map_pool.MatchmakerQueueMapPool">MatchmakerQueueMapPool</a>] = (),<br>featured_mod_id: int | None = None,<br>leaderboard_id: int | None = None)</span>
 </code></dt>
 <dd>
 <details class="source">
@@ -70,12 +70,16 @@ class MatchmakerQueue:
         team_size: int = 1,
         params: Optional[dict[str, Any]] = None,
         map_pools: Iterable[MatchmakerQueueMapPool] = (),
+        featured_mod_id: Optional[int] = None,
+        leaderboard_id: Optional[int] = None,
     ):
         self.game_service = game_service
         self.name = name
         self.id = queue_id
         self.featured_mod = featured_mod
+        self.featured_mod_id = featured_mod_id
         self.rating_type = rating_type
+        self.leaderboard_id = leaderboard_id
         self.team_size = team_size
         self.rating_peak = 1000.0
         self.params = params or {}
