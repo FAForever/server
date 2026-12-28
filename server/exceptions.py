@@ -31,13 +31,20 @@ class BanError(Exception):
         self.ban_expiry = ban_expiry
         self.ban_reason = ban_reason
 
+    @property
     def message(self):
-        return (
-            f"You are banned from FAF {self._ban_duration_text()}. <br>"
-            f"Reason: <br>{self.ban_reason}<br><br>"
-            "<i>If you would like to appeal this ban, please send an email to: "
-            "moderation@faforever.com</i>"
-        )
+        """
+        Localizable ban message. The client renders this using the key and
+        params with the appropriate locale instead of receiving a hardcoded
+        English string.
+        """
+        return {
+            "key": "ban",
+            "params": {
+                "duration": self._ban_duration_text(),
+                "reason": self.ban_reason,
+            }
+        }
 
     def _ban_duration_text(self):
         ban_duration = self.ban_expiry - datetime_now()

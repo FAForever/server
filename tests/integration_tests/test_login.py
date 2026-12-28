@@ -43,11 +43,11 @@ async def test_server_ban(lobby_server, user):
     assert msg == {
         "command": "notice",
         "style": "error",
-        "text": (
-            "You are banned from FAF forever. <br>Reason: <br>Test permanent ban"
-            "<br><br><i>If you would like to appeal this ban, please send an "
-            "email to: moderation@faforever.com</i>"
-        )
+        "key": "ban",
+        "params": {
+            "duration": "forever",
+            "reason": "Test permanent ban",
+        }
     }
 
 
@@ -78,11 +78,11 @@ async def test_server_ban_token(lobby_server, user, jwk_priv_key, jwk_kid):
     assert msg == {
         "command": "notice",
         "style": "error",
-        "text": (
-            "You are banned from FAF forever. <br>Reason: <br>Test permanent ban"
-            "<br><br><i>If you would like to appeal this ban, please send an "
-            "email to: moderation@faforever.com</i>"
-        )
+        "key": "ban",
+        "params": {
+            "duration": "forever",
+            "reason": "Test permanent ban",
+        }
     }
 
 
