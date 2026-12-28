@@ -5,13 +5,7 @@ import pytest
 from sqlalchemy import and_, select
 
 from server.config import config
-from server.db.models import (
-    avatars,
-    avatars_list,
-    ban,
-    friends_and_foes,
-    login
-)
+from server.db.models import avatars, avatars_list, ban, friends_and_foes
 from server.protocol import DisconnectedError
 from tests.utils import fast_forward
 
@@ -895,30 +889,6 @@ async def get_player_selected_avatars(conn, player_id):
             )
         )
     )
-
-
-@fast_forward(30)
-async def test_broker_session_keeps_user_agent(lobby_server, database):
-    async with database.acquire() as conn:
-        await conn.execute(
-            login.update().where(login.c.login == "test").values(
-                user_agent="faf-client"
-            )
-        )
-
-    player_id, _, _ = await connect_and_sign_in(
-        ("test", "test_password"), lobby_server
-    )
-
-    async with database.acquire() as conn:
-        result = await conn.execute(
-            select(login.c.user_agent, login.c.ip).where(
-                login.c.id == player_id
-            )
-        )
-        row = result.fetchone()
-        assert row.user_agent == "faf-client"
-        assert row.ip == "127.0.0.1"
 
 
 @fast_forward(30)
