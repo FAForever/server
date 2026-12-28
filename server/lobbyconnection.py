@@ -773,16 +773,18 @@ class LobbyConnection:
         )
         metrics.user_logins.labels("success", method).inc()
 
-        async with self._db.acquire() as conn:
-            await conn.execute(
-                t_login.update().where(
-                    t_login.c.id == player_id
-                ).values(
-                    ip=self.peer_address.host,
-                    user_agent=self.user_agent,
-                    last_login=func.now()
+        # Otherwise faf-player-service records these.
+        if config.TRACK_PLAYER_STATE:
+            async with self._db.acquire() as conn:
+                await conn.execute(
+                    t_login.update().where(
+                        t_login.c.id == player_id
+                    ).values(
+                        ip=self.peer_address.host,
+                        user_agent=self.user_agent,
+                        last_login=func.now()
+                    )
                 )
-            )
 
         self.player = Player(
             login=username,

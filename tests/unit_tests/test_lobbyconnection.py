@@ -1,3 +1,4 @@
+from datetime import datetime
 from hashlib import sha256
 from unittest import mock
 
@@ -7,7 +8,7 @@ from sqlalchemy import and_, select
 from sqlalchemy.exc import OperationalError
 
 from server.config import config
-from server.db.models import ban, friends_and_foes
+from server.db.models import ban, friends_and_foes, login
 from server.exceptions import ClientError
 from server.game_service import GameService
 from server.gameconnection import GameConnection
@@ -687,6 +688,49 @@ async def test_command_avatar_list(lobbyconnection: LobbyConnection):
         "command": "avatar",
         "avatarlist": [{"url": "https://content.faforever.com/faf/avatars/qai2.png", "tooltip": "QAI"}, {"url": "https://content.faforever.com/faf/avatars/UEF.png", "tooltip": "UEF"}]
     })
+
+
+@pytest.mark.parametrize("track_player_state", (True, False))
+async def test_player_login_recorded_only_when_tracking(
+    mocker,
+    database,
+    lobbyconnection: LobbyConnection,
+    track_player_state
+):
+    mocker.patch(
+        "server.lobbyconnection.config.TRACK_PLAYER_STATE",
+        track_player_state
+    )
+    old_values = ("10.0.0.1", "other-client", datetime(2020, 1, 1))
+    async with database.acquire() as conn:
+        await conn.execute(
+            login.update().where(login.c.id == 1).values(
+                ip=old_values[0],
+                user_agent=old_values[1],
+                last_login=old_values[2]
+            )
+        )
+    lobbyconnection.player_service.get_player.return_value = None
+    lobbyconnection.user_agent = "faf-client"
+
+    await lobbyconnection.on_player_login(
+        1, "test", "token", publish_welcome_messages=False
+    )
+
+    async with database.acquire() as conn:
+        result = await conn.execute(
+            select(
+                login.c.ip, login.c.user_agent, login.c.last_login
+            ).where(login.c.id == 1)
+        )
+        row = result.fetchone()
+
+    if track_player_state:
+        assert row.ip == "127.0.0.1"
+        assert row.user_agent == "faf-client"
+        assert row.last_login > old_values[2]
+    else:
+        assert tuple(row) == old_values
 
 
 async def test_command_avatar_select(database, lobbyconnection: LobbyConnection):
