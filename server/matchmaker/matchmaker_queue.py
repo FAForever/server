@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import math
 import time
 from collections import OrderedDict
 from concurrent.futures import CancelledError
@@ -91,6 +92,9 @@ class MatchmakerQueue:
         self.map_pools[matchmaker_queue_map_pool.map_pool.id] = matchmaker_queue_map_pool
 
     def get_map_pool_for_rating(self, rating: float) -> Optional[MapPool]:
+        # The bounds are whole numbers and both inclusive. Without rounding, a
+        # rating of 999.25 is in neither of the pools "to 999" and "from 1000".
+        rating = math.floor(rating)
         for _, map_pool, min_rating, max_rating, *_, in self.map_pools.values():
             if min_rating is not None and rating < min_rating:
                 continue
