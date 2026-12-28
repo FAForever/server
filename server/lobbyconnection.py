@@ -773,15 +773,20 @@ class LobbyConnection:
         )
         metrics.user_logins.labels("success", method).inc()
 
+        login_values = {
+            "ip": self.peer_address.host,
+            "last_login": func.now(),
+        }
+        # Unknown for sessions from the message broker, which answers
+        # `ask_session` itself. faf-player-service records it for those.
+        if self.user_agent is not None:
+            login_values["user_agent"] = self.user_agent
+
         async with self._db.acquire() as conn:
             await conn.execute(
                 t_login.update().where(
                     t_login.c.id == player_id
-                ).values(
-                    ip=self.peer_address.host,
-                    user_agent=self.user_agent,
-                    last_login=func.now()
-                )
+                ).values(**login_values)
             )
 
         self.player = Player(
