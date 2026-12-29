@@ -196,6 +196,36 @@ def test_search_boundaries(matchmaker_players):
     assert p1.ratings[RatingType.LADDER_1V1][0] < s1.boundary_75[1]
 
 
+def test_queue_search_ratings_1v1(queue_factory, player_factory):
+    queue = queue_factory(rating_type=RatingType.LADDER_1V1, team_size=1)
+    queue.push(Search([
+        player_factory(player_id=1, ladder_rating=(1504, 100)),
+    ]))
+    # New players are matched on their adjusted mean
+    queue.push(Search([
+        player_factory(player_id=2, ladder_rating=(1500, 500), ladder_games=0),
+    ]))
+
+    assert queue.to_dict()["search_ratings"] == [
+        1500,
+        config.NEWBIE_BASE_MEAN
+    ]
+
+
+def test_queue_search_ratings_team(queue_factory, player_factory):
+    queue = queue_factory(rating_type=RatingType.LADDER_1V1, team_size=3)
+    queue.push(Search([
+        player_factory(player_id=1, ladder_rating=(1504, 100)),
+    ]))
+    # The whole party counts, not just the first player
+    queue.push(Search([
+        player_factory(player_id=2, ladder_rating=(1000, 100)),
+        player_factory(player_id=3, ladder_rating=(2000, 100)),
+    ]))
+
+    assert queue.to_dict()["search_ratings"] == [1200, 1200]
+
+
 def test_search_expansion_controlled_by_failed_matching_attempts(matchmaker_players):
     p1 = matchmaker_players[1]
     s1 = Search([p1])

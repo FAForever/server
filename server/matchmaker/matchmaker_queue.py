@@ -284,6 +284,17 @@ class MatchmakerQueue:
         self._is_running = False
         self.timer.cancel()
 
+    def get_matching_rating(self, search: Search) -> float:
+        """
+        Return the rating that this queue uses to match the given search.
+
+        The 1v1 matchmaker compares mean ratings (adjusted for new players)
+        while the team matchmaker compares the average displayed rating.
+        """
+        if self.team_size == 1:
+            return search.ratings[0].mean
+        return search.average_rating
+
     def to_dict(self):
         """
         Return a fuzzy representation of the searches currently in the queue
@@ -298,6 +309,14 @@ class MatchmakerQueue:
                 ndigits=2
             ),
             "num_players": self.num_players,
+            # One entry per search, rounded to 10
+            "search_ratings": [
+                int(round(self.get_matching_rating(search), -1))
+                for search in self._queue.keys()
+            ],
+            # The boundaries are centered on the mean rating of the first player
+            # in the search, so they are only meaningful for 1v1 queues. Use
+            # `search_ratings` to get the rating that is used for matching.
             "boundary_80s": [search.boundary_80 for search in self._queue.keys()],
             "boundary_75s": [search.boundary_75 for search in self._queue.keys()],
             # TODO: Remove, the client should query the API for this
